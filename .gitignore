@@ -1,0 +1,80 @@
+# Локальные требования и метаданные Windows
+/TASK.md
+*:Zone.Identifier
+
+# Переменные окружения и локальные секреты
+.env
+.env.*
+.envrc
+*.env
+*.env.*
+env.local
+env.production
+env.development
+env.test
+env.staging
+secrets/
+!env.example
+!.env.example
+
+# Ключи и сертификаты
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+id_ecdsa_sk
+id_ed25519_sk
+*.key
+*.pem
+*.ppk
+*.p12
+*.pfx
+*.jks
+*.crt
+*.cer
+*.der
+*.csr
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+ENV/
+
+# Журналы и временные файлы
+logs/
+*.log
+*.log.*
+*.tmp
+*.temp
+*.bak
+
+# В examples/ допускаются только обезличенные журналы демопрогонов
+!/examples/**/logs/
+!/examples/**/*.log
+!/examples/**/*.log.[0-9]
+
+# Редакторы и IDE
+.idea/
+.vscode/
+.vs/
+*.iml
+*.code-workspace
+*.swp
+*.swo
+*~
+
+# SQLite и сопутствующие файлы транзакций
+*.sqlite
+*.sqlite3
+*.db
+*.db3
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+*.db3-*
