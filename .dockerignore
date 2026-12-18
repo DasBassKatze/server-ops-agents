@@ -19,3 +19,11 @@
 !lab/database/schema.sql
 !lab/database/seed.sql
 !lab/config/pg_hba.conf
+
+!agent/
+!agent/Dockerfile
+!agent/*.py
+!agent/sql/
+!agent/sql/schema.sql
+!tests/
+!tests/test_*.py

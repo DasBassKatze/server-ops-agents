@@ -1,4 +1,21 @@
 services:
+  agent:
+    build:
+      context: .
+      dockerfile: agent/Dockerfile
+    user: "1000:1000"
+    networks: [target_net]
+    volumes:
+      - agent_data:/var/lib/agent
+      - agent_journal:/var/log/agent
+    environment:
+      TARGET_SSH_HOST: ${TARGET_SSH_HOST:-target}
+      TARGET_SSH_USER: ${TARGET_SSH_USER:-ops}
+      TARGET_SSH_KEY: ${TARGET_SSH_KEY:-/run/secrets/target_ssh_key}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
   lab-keys:
     profiles: [lab]
     image: server-ops-agents-lab:local
@@ -39,6 +56,8 @@ networks:
   target_net:
     external: true
 volumes:
+  agent_data:
+  agent_journal:
   lab_client_key:
   lab_public_key:
   lab_identity:
