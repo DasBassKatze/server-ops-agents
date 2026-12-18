@@ -78,3 +78,23 @@ logs/
 *.sqlite3-*
 *.db-*
 *.db3-*
+
+# Рабочие резервные копии, дампы и необезличенные журналы
+backups/
+backup/
+dumps/
+*.dump
+*.dump.gz
+*.backup
+*.sql.gz
+*.sql.zst
+*.pgdump
+*.sql
+!/lab/database/schema.sql
+!/lab/database/seed.sql
+!/agent/sql/schema.sql
+*.jsonl
+*.jsonl.gz
+journal.jsonl
+!/examples/**/*.jsonl
+raw-logs/

@@ -1,0 +1,12 @@
+**
+!lab/
+!lab/Dockerfile
+!lab/entrypoint.sh
+!lab/keygen.sh
+!lab/config/
+!lab/config/nginx.conf
+!lab/config/sshd_config
+!lab/config/supervisord.conf
+!lab/cron/
+!lab/cron/backup.sh
+!lab/cron/lab-backup

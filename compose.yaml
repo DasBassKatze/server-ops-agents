@@ -1,0 +1,46 @@
+services:
+  lab-keys:
+    profiles: [lab]
+    image: server-ops-agents-lab:local
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: lab/Dockerfile
+    entrypoint: ["/usr/local/bin/keygen.sh"]
+    network_mode: none
+    volumes:
+      - lab_client_key:/client
+      - lab_public_key:/public
+
+  target:
+    profiles: [lab]
+    image: server-ops-agents-lab:local
+    pull_policy: never
+    depends_on:
+      lab-keys:
+        condition: service_completed_successfully
+    networks: [target_net]
+    ports:
+      - "127.0.0.1:${LAB_HTTPS_PORT:-8443}:443"
+    volumes:
+      - lab_public_key:/etc/lab-public:ro
+      - lab_identity:/var/lib/lab-identity
+      - lab_data:/var/lib/postgresql
+      - lab_backups:/var/backups/postgresql
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD-SHELL", "runuser -u postgres -- pg_isready -q && curl -fsS --cacert /var/lib/lab-identity/tls.crt https://localhost/ >/dev/null && supervisorctl status >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+networks:
+  target_net:
+    external: true
+volumes:
+  lab_client_key:
+  lab_public_key:
+  lab_identity:
+  lab_data:
+  lab_backups:

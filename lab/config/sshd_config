@@ -1,0 +1,11 @@
+HostKey /var/lib/lab-identity/ssh_host_ed25519_key
+AllowUsers ops
+PermitRootLogin no
+UsePAM yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+AuthorizedKeysFile /etc/lab-public/authorized_keys
+DisableForwarding yes
+Subsystem sftp internal-sftp

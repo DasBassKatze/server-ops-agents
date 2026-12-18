@@ -1,0 +1,2 @@
+# Ежедневно в 03:00 UTC. Ручной запуск также выполняется от postgres.
+0 3 * * * postgres /usr/local/bin/backup.sh >> /var/backups/postgresql/backup.log 2>&1
