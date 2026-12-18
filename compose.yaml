@@ -29,7 +29,7 @@ services:
       - lab_backups:/var/backups/postgresql
     stop_grace_period: 60s
     healthcheck:
-      test: ["CMD-SHELL", "runuser -u postgres -- pg_isready -q && curl -fsS --cacert /var/lib/lab-identity/tls.crt https://localhost/ >/dev/null && supervisorctl status >/dev/null"]
+      test: ["CMD-SHELL", "runuser -u postgres -- pg_isready -q && curl -fsS --cacert /var/lib/lab-identity/tls.crt https://localhost/health >/dev/null && supervisorctl status >/dev/null"]
       interval: 10s
       timeout: 5s
       retries: 5

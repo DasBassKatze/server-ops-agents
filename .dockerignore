@@ -10,3 +10,12 @@
 !lab/cron/
 !lab/cron/backup.sh
 !lab/cron/lab-backup
+!lab/app/
+!lab/app/requirements.txt
+!lab/app/main.py
+!lab/app/index.html
+!lab/database/
+!lab/database/init.sql
+!lab/database/schema.sql
+!lab/database/seed.sql
+!lab/config/pg_hba.conf

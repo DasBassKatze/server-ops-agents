@@ -7,13 +7,13 @@ exec 9>.backup.lock
 flock -n 9 || exit 1
 tmp=$(mktemp .dump.XXXXXXXX)
 trap 'rm -f -- "$tmp"' EXIT
-pg_dump -Fc -d postgres -f "$tmp"
+pg_dump -Fc -d loyalty -f "$tmp"
 pg_restore --file=/dev/null "$tmp"
-name="postgres-$(date -u +%Y%m%dT%H%M%S%N).dump"
+name="loyalty-$(date -u +%Y%m%dT%H%M%S%N).dump"
 mv -- "$tmp" "$name"
 # Лексикографический порядок совпадает с временем создания в UTC.
 export LC_ALL=C
-copies=(postgres-*.dump)
+copies=(loyalty-*.dump)
 if (( ${#copies[@]} > 7 )); then
     rm -- "${copies[@]:0:${#copies[@]}-7}"
 fi

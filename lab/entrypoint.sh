@@ -27,4 +27,17 @@ if [[ ! -e $PGDATA/PG_VERSION ]]; then
 fi
 /usr/sbin/sshd -t
 nginx -t
+# Временный процесс PostgreSQL доступен только локально до старта Supervisor.
+as_postgres() {
+    runuser -u postgres -- "/usr/lib/postgresql/16/bin/$@"
+}
+as_postgres pg_ctl -D "$PGDATA" -o "-c listen_addresses= -c hba_file=/etc/loyalty/pg_hba.conf" -w start
+stop_init_db() {
+    as_postgres pg_ctl -D "$PGDATA" -m fast -w stop
+}
+trap stop_init_db EXIT
+as_postgres psql -X -v ON_ERROR_STOP=1 -d postgres -f /opt/loyalty-db/init.sql
+stop_init_db
+trap - EXIT
+
 exec /usr/bin/supervisord -n -c /etc/supervisor/supervisord.conf

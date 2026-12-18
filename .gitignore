@@ -90,6 +90,7 @@ dumps/
 *.sql.zst
 *.pgdump
 *.sql
+!/lab/database/init.sql
 !/lab/database/schema.sql
 !/lab/database/seed.sql
 !/agent/sql/schema.sql

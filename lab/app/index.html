@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Программа лояльности</title>
+<style>
+body { max-width: 930px; margin: 32px auto; padding: 0 16px; font: 16px/1.5 system-ui; color: #203349 }
+section,nav { display: flex; gap: 20px; flex-wrap: wrap; align-items: center }
+section { justify-content: space-between; background: #edf5f4; padding: 16px 24px; border-radius: 8px }
+strong { display: block; font-size: 24px }
+div { overflow: auto }
+table { width: 100%; border-collapse: collapse; text-align: left; white-space: nowrap }
+td,th { padding: 9px; border-bottom: 1px solid #dae3e8 }
+th { background: #f5f7fb }
+a { color: #08685b }
+nav { margin: 20px 0 }
+</style>
+<h1>Программа лояльности</h1>
+<section>
+  <span>Пользователи<strong>{{ total }}</strong></span>
+  <span>Активные<strong>{{ stats.active }}</strong></span>
+  <span>Заказы<strong>{{ stats.orders }}</strong></span>
+  <span>Бонусы на счетах<strong>{{ stats.balance }}</strong></span>
+</section>
+<h2>Пользователи</h2>
+<div>
+<table>
+<thead><tr><th>ID</th><th>Имя</th><th>Бонусы</th><th>Тип</th><th>Статус</th><th>Регистрация</th></tr></thead>
+<tbody>
+{% for u in items %}
+<tr><td>{{ u.id }}</td><td>{{ u.name }}</td><td>{{ u.bonus_balance }}</td>
+<td>{{ 'Тестовый' if u.is_test else 'Обычный' }}</td>
+<td>{{ 'Активен' if u.is_active else 'Неактивен' }}</td>
+<td>{{ u.created_at.strftime('%d.%m.%Y') }}</td></tr>
+{% else %}
+<tr><td colspan="6">На этой странице нет пользователей. <a href="/">В начало</a></td></tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+<nav>
+{% if page > 1 %}<a href="?page={{ page-1 }}&amp;page_size={{ page_size }}">← Назад</a>{% endif %}
+{% if items %}Страница {{ page }} из {{ pages }}{% endif %}
+{% if page < pages %}<a href="?page={{ page+1 }}&amp;page_size={{ page_size }}">Далее →</a>{% endif %}
+</nav>
+</html>
