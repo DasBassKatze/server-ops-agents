@@ -27,3 +27,6 @@
 !agent/sql/schema.sql
 !tests/
 !tests/test_*.py
+!agent/requirements.txt
+!agent/tools/
+!agent/tools/*.py

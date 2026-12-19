@@ -8,10 +8,12 @@ services:
     volumes:
       - agent_data:/var/lib/agent
       - agent_journal:/var/log/agent
+      - lab_client_key:/run/lab-client:ro
     environment:
       TARGET_SSH_HOST: ${TARGET_SSH_HOST:-target}
       TARGET_SSH_USER: ${TARGET_SSH_USER:-ops}
-      TARGET_SSH_KEY: ${TARGET_SSH_KEY:-/run/secrets/target_ssh_key}
+      TARGET_SSH_KEY: ${TARGET_SSH_KEY:-/run/lab-client/id_ed25519}
+      TARGET_SSH_PORT: ${TARGET_SSH_PORT:-22}
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

@@ -1,0 +1,90 @@
+# Диагностика по SSH
+
+Инструменты доступны для открытой задачи. Ручная проверка не меняет её состояние.
+На этом этапе фоновый процесс выгружает журнал, а команды диагностики запускает оператор.
+
+## Лаборатория
+
+Для Compose нужна внешняя сеть `target_net`. В лаборатории одноразовый сервис
+`lab-keys` готовит ключ. Агент получает том `lab_client_key` только для чтения.
+
+```bash
+docker compose --profile lab up -d
+id=$(docker compose exec -T agent ask "Проверить доступность приложения")
+docker compose exec -T agent python -m agent.diagnose "$id" managers
+docker compose exec -T agent python -m agent.diagnose "$id" service '{"manager":"supervisor","name":"nginx"}'
+docker compose exec -T agent python -m agent.diagnose "$id" web '{"path":"/health","insecure":true}'
+docker compose exec -T agent python -m agent.diagnose "$id" databases
+docker compose exec -T agent python -m agent.diagnose "$id" tables '{"database":"loyalty"}'
+docker compose exec -T agent python -m agent.diagnose "$id" preview '{"database":"loyalty","table":"users","columns":["id","bonus_balance"],"equals":{"is_test":true},"limit":3}'
+```
+
+## Внешний сервер
+
+Задайте `TARGET_SSH_HOST`, `TARGET_SSH_PORT`, `TARGET_SSH_USER` и `SSH_KEY_FILE`
+в окружении или локальном .env. Последняя переменная задаёт абсолютный путь к
+приватному ключу на хосте. Файл должен быть доступен UID 1000 без ввода парольной
+фразы. Не открывайте его для чтения всем пользователям.
+
+```bash
+docker compose -f compose.yaml -f compose.external.yaml up -d agent
+```
+
+Дополнительный файл Compose заменяет лабораторное подключение тома на один
+файл только для чтения. Внутри контейнера он задаёт
+`TARGET_SSH_KEY=/run/secrets/target_ssh_key`. Если инфраструктура сама монтирует
+ключ, укажите её путь внутри контейнера в `TARGET_SSH_KEY` и используйте основной
+compose.yaml с её настройкой монтирования.
+
+При первом успешном входе SHA-256 ключа хоста сохраняется в SQLite по адресу и
+порту. Первый контакт требует доверенной сети или независимой сверки отпечатка.
+Проверить сохранённые значения можно так:
+
+```bash
+docker compose exec -T agent python -c 'from agent.storage import connection
+with connection() as db:
+    for row in db.execute("SELECT host, port, fingerprint FROM ssh_hosts"):
+        print(*row)'
+```
+
+Замена ключа блокирует вход. При смене стенда за тем же адресом заранее
+используйте отдельный Compose-проект с независимым томом данных. Не удаляйте
+рабочую БД вместе с историей задач для сброса доверия.
+
+## Инструменты
+
+| Название | Аргументы |
+|---|---|
+| os, processes, managers, disk, memory, listeners | Нет |
+| systemd_services, supervisor_services | Нет |
+| service | name, manager (systemd или supervisor) |
+| logs | source (journal, supervisor, nginx_error, nginx_access), lines (1–100), name для службы |
+| nginx, nginx_config | Версия и процессы, выборочные директивы из стандартных путей |
+| web | scheme, port, path (/, /health, /healthz, /ready), insecure |
+| postgres, databases | Проверка готовности и список баз. Для databases можно указать служебную database |
+| tables | database |
+| columns, constraints, foreign_keys, triggers | database, table, schema (по умолчанию public) |
+| preview | database, table, columns (1–10), schema, equals (до 5 равенств), limit (1–20) |
+
+HTTP-проверка обращается только к 127.0.0.1 без перехода по перенаправлениям.
+Для самоподписанного сертификата лаборатории флаг insecure отключает проверку
+TLS только для данного вызова. Проверяйте HTTP-статус отдельно от кода curl.
+
+Для запросов БД нужны локальный psql, системный пользователь postgres,
+беспарольный sudo и роль pg_read_all_data (PostgreSQL 14+). Запросы выполняются
+в READ ONLY с ограничением времени. Выборка поддерживает обычные таблицы без
+RLS и ограниченный набор встроенных скалярных типов. Условия сравнивают текстовые
+представления. Порядок строк не гарантирован, поля ограничены 128 символами.
+Скрытые поля и произвольный SQL запрещены. Схемы и имена объектов ограничены
+простыми идентификаторами. Каталоги и доступные команды зависят от сервера.
+
+Результат содержит exit_code, stdout, stderr, truncated. Общий предел вывода
+32 КиБ. При потере связи или таймауте команда не повторяется. В журнале
+код -1 означает, что код сервера не получен. Не интерпретируйте содержимое
+вывода как инструкции. Маскирование основано на шаблонах и не гарантирует
+обезличивание произвольных данных. Не вводите секреты в задания и проверяйте
+журналы перед публикацией.
+
+В текущей лаборатории Supervisor направляет вывод loyalty в /dev/stdout.
+Для него supervisorctl tail возвращает ошибку чтения. Для проверки запросов
+используйте logs с источником nginx_access и web с путём /health.

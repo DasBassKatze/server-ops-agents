@@ -1,0 +1,14 @@
+# Для внешнего сервера подключаем только предоставленный файл.
+services:
+  agent:
+    volumes: !override
+      - agent_data:/var/lib/agent
+      - agent_journal:/var/log/agent
+      - type: bind
+        source: ${SSH_KEY_FILE:?Укажите путь к приватному ключу на хосте}
+        target: /run/secrets/target_ssh_key
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      TARGET_SSH_KEY: /run/secrets/target_ssh_key

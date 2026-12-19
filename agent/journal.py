@@ -3,6 +3,7 @@ import os
 from uuid import uuid4
 from pathlib import Path
 
+from agent.redact import mask
 from agent.storage import DATABASE, connection
 
 JOURNAL = Path("/var/log/agent/journal.jsonl")
@@ -12,12 +13,13 @@ def record(db, task, actor, kind, content, *, version=None, exit_code=None):
     """Вызывается в той же транзакции, что и изменение задачи."""
     db.execute(
         "INSERT INTO events(task,actor,type,content,version,exit_code) VALUES (?,?,?,?,?,?)",
-        (task, actor, kind, content, version, exit_code),
+        (task, actor, kind, mask(content), version, exit_code),
     )
 
 
 def encode(row):
     event = {k: v for k, v in dict(row).items() if v is not None}
+    event["content"] = mask(event["content"])
     event["task"] = str(event["task"])
     return (json.dumps(event, ensure_ascii=False) + "\n").encode()
 
