@@ -72,8 +72,8 @@ class VerifyAgent:
         message = (f"Verify — {op.manager} / {op.name} — {fresh.state}, PID {fresh.pid}. "
                    f"{op.endpoint.describe()} — HTTP {fresh.http or 'нет ответа'}, curl {fresh.curl}.")
         if op.verb == Verb.RESTART and fresh.pid == plan.before.pid:
-            return Verdict(False, message + " Смена PID после restart не подтверждена.")
-        return Verdict(passed, message + (" Проверка пройдена." if passed else " Проверка не пройдена."))
+            return Verdict(False, message + " Смена PID после restart не подтверждена.", fresh.http)
+        return Verdict(passed, message + (" Проверка пройдена." if passed else " Проверка не пройдена."), fresh.http)
 
     def check_no_changes(self, task, request, target, insecure):
         if not web_diagnostic(request) or not target or target != identity(self.path, self.config):
@@ -98,4 +98,4 @@ class VerifyAgent:
             message += " Повторный запрос выполнен без проверки сертификата."
         if not passed:
             message += f" Проверка не пройдена (nginx rc={nginx.exit_code}, curl rc={web.exit_code})."
-        return Verdict(passed, message + (" Изменений не вносили." if passed else ""))
+        return Verdict(passed, message + (" Изменений не вносили." if passed else ""), code)

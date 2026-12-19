@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock
 import pytest
 
-from agent import pgchange as sql
+from agent import memory, pgchange as sql
 from agent.models import Plan
 from agent.llm import Limits
 from agent.ops import OpsAgent
@@ -93,6 +93,11 @@ def test_real(tmp_path, monkeypatch):
     task = prepare(DELETE)
     assert ops.investigate.return_value.count == 10
     execute(task)
+    with connection(path) as db:
+        for request, method in (("Удалить пользователей", "delete"), ("Начислить бонусы", "ledger")):
+            item, = memory.recall(db, target, task + 1, request)
+            assert item["facts"] == dict(database=DB, table="users", method=method,
+                                        verb="delete" if method == "delete" else "credit", outcome="verified")
 
 
 @pytest.mark.skipif(not os.getenv("PG_TEST_KEY"),reason="Нужна временная БД прямых начислений")
@@ -139,6 +144,9 @@ def test_real_direct(tmp_path, monkeypatch):
     assert not pg.verify(task,old).passed
     with connection(path) as db:
         assert db.execute("SELECT result FROM operations WHERE task=?",(task,)).fetchone()[0]=="ROLLBACK"
+        hints = memory.recall(db, target, task + 1, "Начисли бонусы")
+        assert [h["facts"]["outcome"] for h in hints] == ["rollback", "verified"]
+        assert all(h["facts"]["method"] == "direct" for h in hints)
     print("Контрольное начисление +20, конкурентная запись +1, повторное начисление отменено")
 
 

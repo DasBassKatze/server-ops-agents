@@ -1,6 +1,7 @@
 import time
 from typing import Protocol
 
+from agent import memory
 from agent.executor import Executor, Stale
 from agent.pgexecutor import Postgres
 from agent.llm import OpsError
@@ -86,6 +87,13 @@ class Orchestrator:
             (row["id"], row["version"]),
         ).rowcount
         if unknown:
+            try:
+                plan = Plan.load(current_plan(db, row, approved=True)["body"])
+            except (ValueError, KeyError, TypeError):
+                # Повреждённому плану нельзя доверять даже как источнику подсказок.
+                plan = None
+            if plan:
+                memory.outcome(db, row["id"], plan.target, plan, "unknown")
             message = "Результат операции неизвестен. Автоповтор запрещён, нужна ручная проверка."
         move(db, row, State.FAILED, message)
         record(db, row["id"], "system", "result", message, version=row["version"])
@@ -133,6 +141,7 @@ class Orchestrator:
                 applied = self.postgres.execute(task, version, plan)
             except Stale as exc:
                 with connection(self.path, write=True) as db:
+                    memory.outcome(db, task, plan.target, plan, "stale")
                     invalidate(db, row, str(exc))
                 return
             if applied:
@@ -141,6 +150,7 @@ class Orchestrator:
                 with connection(self.path, write=True) as db:
                     db.execute("UPDATE operations SET state='completed',result='ROLLBACK' "
                                "WHERE task=? AND version=? AND state='started'", (task,version))
+                    memory.outcome(db, task, plan.target, plan, "rollback")
                     invalidate(db, row, "Транзакция отменена из-за расхождения или блокировки.")
             return
         if plan.operation is not None and self.executor is not None:
@@ -148,6 +158,7 @@ class Orchestrator:
                 code = self.executor.execute(task, version, plan)
             except Stale as exc:
                 with connection(self.path, write=True) as db:
+                    memory.outcome(db, task, plan.target, plan, "stale")
                     invalidate(db, row, str(exc))
                 return
             result = f"{plan.operation.describe()} — код завершения {code}."
@@ -182,6 +193,8 @@ class Orchestrator:
             if changed.rowcount != 1:
                 raise Conflict("Нет начатой операции")
             if failed:
+                plan = Plan.load(current_plan(db, row, approved=True)["body"])
+                memory.outcome(db, task, plan.target, plan, "command_failed")
                 move(db, row, State.FAILED, result + " Проверьте состояние вручную. Автоповтор запрещён.")
             else:
                 move(db, row, State.VERIFYING, "Операция выполнена. Требуется проверка Verify.")
@@ -195,18 +208,22 @@ class Orchestrator:
                 (row["id"], row["version"]),
             ).fetchone():
                 raise Conflict("Нет результата исполнения")
-        return self.verify.check(row["id"], row["request"], Plan.load(plan["body"]))
+        approved = Plan.load(plan["body"])
+        return approved, self.verify.check(row["id"], row["request"], approved)
 
     def _verify(self, row):
         if row["review_target"] is not None:
+            plan = None
             verdict = self.reviewer.check_no_changes(
                 row["id"], row["request"], row["review_target"], bool(row["insecure"]))
         else:
-            verdict = self._verify_operation(row)
+            plan, verdict = self._verify_operation(row)
         if not isinstance(verdict, Verdict) or type(verdict.passed) is not bool:
             raise Conflict("Неверный результат проверки")
         with connection(self.path, write=True) as db:
             state = State.DONE if verdict.passed else State.INVESTIGATING
+            memory.outcome(db, row["id"], plan.target if plan else row["review_target"], plan,
+                           "verified" if verdict.passed else "unconfirmed", verdict.http)
             move(db, row, state, verdict.message)
             record(db, row["id"], "verify", "verify", verdict.message, version=row["version"])
             record(db, row["id"], "system", "result", state, version=row["version"])

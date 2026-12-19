@@ -243,6 +243,8 @@ def test_no_automatic_replay(env, fault):
         assert op["state"] == ("completed" if fault == "rc" else "unknown")
         last = db.execute("SELECT exit_code FROM events WHERE type='command' ORDER BY id DESC").fetchone()[0]
         assert last == (1 if fault == "rc" else -1)
+        fact = json.loads(db.execute("SELECT value FROM memory").fetchone()[0])
+        assert fact["outcome"] == ("command_failed" if fault == "rc" else "unknown")
 
 
 @pytest.mark.parametrize("fault", ["service", "http", "pid"])
@@ -293,3 +295,21 @@ def test_second_authorization_check_after_ssh_probes(env, monkeypatch, reason):
     assert e.state() == ("investigating" if reason == "expired" else "failed")
     with connection(e.db) as db:
         assert not db.execute("SELECT * FROM operations").fetchall()
+
+
+@pytest.mark.parametrize("http", [200, 502])
+def test_memory_only_verified_repair(env, http):
+    from agent.memory import recall
+    e = env
+    plan = e.prepare()
+    e.http = http
+    assert e.worker.step()
+    with connection(e.db) as db:
+        assert not recall(db, plan.target, 2, "сайт")
+    assert e.worker.step()
+    with connection(e.db) as db:
+        item, = recall(db, plan.target, 2, "сайт")
+        assert item["facts"] == dict(service="shop", manager="supervisor", verb="start",
+                                     port=443, before="stopped", http_before=502, http_after=http,
+                                     outcome="verified" if http == 200 else "unconfirmed")
+        assert not recall(db, plan.target, 2, "начисли бонусы")

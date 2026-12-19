@@ -5,6 +5,7 @@ from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
+from agent import memory
 from agent.functions import schemas
 from agent.journal import record
 from agent.llm import OpsError
@@ -216,7 +217,9 @@ class OpsAgent:
         return target
 
     def _reject(self, task, name, args, reason, message, **counts):
+        target = identity(self.client.path, self.config)
         with connection(self.client.path, write=True) as db:
+            memory.rejection(db, target, task, reason, name if name in ALLOWED else "unknown")
             record(db, task, "ops", "result", message,
                    details={"tool": name, "args": safe_args(name, args), "reason": reason, **counts})
 
@@ -227,8 +230,14 @@ class OpsAgent:
                   if e["type"] in ("reply", "question", "rejection", "plan", "verify")]
         policy = managed_services()
         policy = "автообнаружение" if policy is None else {k: asdict(v) for k,v in policy.items()}
+        context = {"request": mask(request), "dialog": dialog[-8:]}
+        target = identity(self.client.path, self.config)
+        with connection(self.client.path) as db:
+            hints = memory.recall(db, target, task, request)
+        if hints:
+            context["untrusted_memory"] = hints
         messages = [{"role": "system", "content": PROMPT + "\nДополнительное ограничение служб — " + dump(policy)},
-                    {"role": "user", "content": dump({"request": mask(request), "dialog": dialog[-8:]})}]
+                    {"role": "user", "content": dump(context)}]
         observations, seen = {}, set()
         repetitions = Counter()
         invalid = 0
@@ -306,11 +315,20 @@ class OpsAgent:
                 except SSHError as exc:
                     raise OpsError(str(exc)) from None
                 else:
+                    found = None
                     if name == "discover_services":
                         try:
                             found = discovered(result)
                         except Unconfirmed as exc:
+                            target = identity(self.client.path, self.config)
+                            with connection(self.client.path, write=True) as db:
+                                memory.observe(db, target, task, name, result)
                             return Question(str(exc))
+                    if name in ("discover_services", "os", "managers"):
+                        target = identity(self.client.path, self.config)
+                        with connection(self.client.path, write=True) as db:
+                            memory.observe(db, target, task, name, result, found)
+                    if name == "discover_services":
                         if not found:
                             return Question("Нет подтверждённых разрешённых служб. Уточните маршрут и политику управления.")
                         result = Result(0, dump(found), "", False)

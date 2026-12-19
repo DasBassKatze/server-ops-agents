@@ -133,3 +133,4 @@ def digest(task, version, body, expires_at):
 class Verdict:
     passed: bool
     message: str
+    http: int | None = None

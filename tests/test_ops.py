@@ -464,3 +464,40 @@ def test_rejected_quote_reason_does_not_log_untrusted_text(lab, monkeypatch):
     events = audit(db)
     assert "Цитата" in events[1]["content"]
     assert "sensitive_value" not in str(events)
+
+
+def test_memory_reaches_next_request_but_is_not_evidence(lab, monkeypatch):
+    from agent.verify import VerifyAgent
+    path, ops = healthy(lab, monkeypatch)
+    first, _, queue, requests, tools = lab
+    worker = Orchestrator(path, ops=ops, reviewer=VerifyAgent(ops.config, path))
+    assert worker.step()
+    with connection(path) as db:
+        assert not db.execute("SELECT * FROM memory").fetchall()
+    assert worker.step()
+    initialize(path)
+    second = Tasks(path).ask("Проверь сайт")
+    queue.extend([[call("no_changes", evidence=[dict(observation=1, quote="HTTP 200"),
+                                               dict(observation=2, quote="nginx")])],
+                  [call("ask_human", question="Повторить проверку?")]])
+    assert worker.step()
+    context = json.loads(requests[-2]["messages"][1]["content"])
+    hint, = context["untrusted_memory"]
+    assert hint["source_task"] == first and hint["facts"] == dict(http=200, port=443, outcome="verified")
+    assert Tasks(path).status(second)[0]["state"] == "awaiting_reply"
+    assert len(tools) == 4
+
+
+def test_memory_of_limit_filtered_by_topic(lab):
+    first, ops, queue, requests, _ = lab
+    worker = Orchestrator(ops.client.path, ops=ops)
+    queue.append([call("web")] * 3)
+    assert worker.step()
+    for request in ("Начисли бонусы", "Проверь сайт"):
+        Tasks(ops.client.path).ask(request)
+        queue.append([call("ask_human", question="Какой адрес?")])
+        assert worker.step()
+    assert "untrusted_memory" not in json.loads(requests[-2]["messages"][1]["content"])
+    item, = json.loads(requests[-1]["messages"][1]["content"])["untrusted_memory"]
+    assert item["source_task"] == first
+    assert item["facts"] == dict(tool="web", outcome="repeat_limit", hint="reuse_current_observations")
