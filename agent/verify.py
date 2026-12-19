@@ -1,6 +1,7 @@
 """Независимая проверка службы и локальной доступности приложения."""
 import re
 
+from agent import pgverify
 from agent.models import NoChanges, Plan, Verdict
 from agent.services import Verb, observe
 from agent.storage import DATABASE
@@ -58,7 +59,7 @@ class VerifyAgent:
 
     def check(self, task: int, request: str, plan: Plan) -> Verdict:
         if plan.data_change and plan.change:
-            return self.postgres.verify(task, plan)
+            return pgverify.verify(self.postgres.query, task, plan)
         op = plan.operation
         if not op or not op.allowed() or plan.target != identity(self.path, self.config):
             return Verdict(False, "Verify не подтвердил сервер или политику проверки службы.")

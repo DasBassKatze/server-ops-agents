@@ -241,8 +241,10 @@ def test_no_automatic_replay(env, fault):
     with connection(e.db) as db:
         op, = db.execute("SELECT * FROM operations")
         assert op["state"] == ("completed" if fault == "rc" else "unknown")
-        last = db.execute("SELECT exit_code FROM events WHERE type='command' ORDER BY id DESC").fetchone()[0]
-        assert last == (1 if fault == "rc" else -1)
+        last = db.execute("SELECT * FROM events WHERE json_extract(details,'$.tool')='service_operation' "
+                          "ORDER BY id DESC").fetchone()
+        assert last["exit_code"] == (1 if fault == "rc" else None)
+        assert json.loads(last["details"])["phase"] == ("completed" if fault == "rc" else "unknown")
         fact = json.loads(db.execute("SELECT value FROM memory").fetchone()[0])
         assert fact["outcome"] == ("command_failed" if fault == "rc" else "unknown")
 

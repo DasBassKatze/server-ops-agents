@@ -5,7 +5,7 @@ from agent import memory
 from agent.executor import Executor, Stale
 from agent.pgexecutor import Postgres
 from agent.llm import OpsError
-from agent.journal import record
+from agent.journal import record, recover_pending
 from agent.models import Conflict, NoChanges, Plan, Question, State, Verdict, digest, required
 from agent.storage import DATABASE, connection
 from agent.tasks import check_replay, current_plan, invalidate, move, task_row
@@ -45,8 +45,15 @@ class Orchestrator:
     def recover(self):
         # Между началом операции и фиксацией результата возможен обрыв связи.
         with connection(self.path, write=True) as db:
+            interrupted = recover_pending(db)
             for op in db.execute("SELECT task FROM operations WHERE state='started'").fetchall():
+                interrupted.discard(op["task"])
                 self._fail(db, task_row(db, op["task"]), "Результат операции неизвестен. Нужна ручная проверка.")
+
+            for task in interrupted:
+                row = task_row(db, task)
+                if row["state"] in (State.INVESTIGATING, State.EXECUTING, State.VERIFYING):
+                    self._fail(db, row, "Прервана удалённая команда. Повторный запуск заблокирован.")
 
     def step(self):
         handlers = {}

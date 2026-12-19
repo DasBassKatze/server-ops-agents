@@ -10,11 +10,11 @@ from pathlib import Path
 
 import paramiko
 
-from agent import pgchange as sql
+from agent import pgchange as sql, pgverify
 from agent.executor import Stale
-from agent.journal import record
+from agent.journal import record, CommandAudit
 from agent.llm import OpsError
-from agent.models import Conflict, State, Verdict
+from agent.models import Conflict, State
 from agent.storage import DATABASE, connection
 from agent.tasks import check_replay, current_plan, task_row
 from agent.tools.ssh import Result, SSHError, _Trust, _exchange, identity
@@ -56,13 +56,15 @@ class Postgres:
         if identity(self.path, self.config) != target:
             raise Stale("Изменился SSH-сервер.")
         trust = _Trust(self.path, self.config)
-        code = -1
+        event = CommandAudit(self.path, task, actor, audit)
+        code = None
 
         def guard():
             if f"{self.config.host}:{self.config.port} {trust.fingerprint}" != target:
                 raise Stale("Другой ключ SSH.")
             if claim:
                 claim()
+            event.start()
 
         try:
             result = _exchange(replace(self.config, timeout=60, max_bytes=524288), trust, command,
@@ -70,9 +72,7 @@ class Postgres:
             code = result.exit_code
             return result
         finally:
-            with connection(self.path, write=True) as db:
-                row = task_row(db, task)
-                record(db, task, actor, "command", audit, version=row["version"] or None, exit_code=code)
+            event.finish(code)
 
     def query(self, task, target, database, query, *, actor="ops", claim=None, audit=None):
         db = sql.ident(database)
@@ -137,9 +137,9 @@ class Postgres:
                     item["operation_id"] = c["operations"][c["ids"].index(row[primary])]
                     item["reason"] = "approved bonus"
             changes.append(dump(item))
-        expected = read(f"SELECT jsonb_build_array({sql.digest_tables(c)}, {sql.digest_tables(c,True)})")
+        expected = read(f"SELECT jsonb_build_array({sql.digest_tables(c)}, {sql.digest_tables(c,True)}, {pgverify.snapshot(c)})")
         sql.need(expected[0] == c["before"], "Данные изменились во время диагностики. Повторить выборку?")
-        c["after"] = expected[1]
+        c["after"], c["verification"] = expected[1:]
         return replace(plan, change=dump(c), fingerprint=c["before"], count=len(rows),
                        selection=f"{db}.{schema}.{name} {dump(criteria)}\n" + "\n".join(changes),
                        action=action, examples=tuple(changes[:3]),
@@ -182,6 +182,8 @@ class Postgres:
         with connection(self.path) as db:
             check(db)
         c = json.loads(plan.change)
+        if not c.get("verification"):
+            raise Stale("План без контрольного снимка Verify требует повторного согласования.")
         query = sql.transaction(c)
         if self.query(task,plan.target,c["database"],"SELECT "+sql.matches(c,False)) != "t":
             raise Stale("Данные или схема изменились.")
@@ -214,13 +216,3 @@ class Postgres:
         except (Stale, OpsError, OSError, EOFError, paramiko.SSHException, SSHError):
             return "unavailable"
         return result if result in ("expected", "original", "different") else "unavailable"
-
-    def verify(self, task, plan):
-        c = json.loads(plan.change)
-        try:
-            result = self.query(task,plan.target,c["database"],"SELECT "+sql.matches(c,True), actor="verify")
-        except (Stale, OpsError, OSError, EOFError, paramiko.SSHException, SSHError):
-            return Verdict(False,"Verify не смог подтвердить результат PostgreSQL.")
-        if result != "t":
-            return Verdict(False,"Verify обнаружил расхождение данных или зависимостей.")
-        return Verdict(True,f"Verify подтвердил изменения для {plan.count} записей и сохранность остальных проверенных данных схемы.")

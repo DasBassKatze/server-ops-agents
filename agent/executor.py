@@ -1,7 +1,7 @@
 """Однократная отправка согласованной операции по SSH."""
 import time
 
-from agent.journal import record
+from agent.journal import record, CommandAudit
 from agent.models import Conflict, Plan, State
 from agent.services import Manager, ServiceOperation, Verb, observe
 from agent.storage import DATABASE, connection
@@ -50,10 +50,10 @@ class Executor:
         op = plan.operation
         command = command_for(op)
         trust = _Trust(self.path, self.config)
-        claimed = False
+        audit = CommandAudit(self.path, task, "ops", command, tool="service_operation",
+                             args={"manager": op.manager, "name": op.name, "verb": op.verb})
 
         def claim():
-            nonlocal claimed
             if f"{self.config.host}:{self.config.port} {trust.fingerprint}" != plan.target:
                 raise Stale("Другой ключ SSH-сервера.")
             try:
@@ -70,9 +70,9 @@ class Executor:
                 db.execute("INSERT INTO operations(task,version,state) VALUES (?,?,'started')", (task, version))
                 record(db, task, "system", "result", f"Операция зарегистрирована — {op.describe()}.",
                        version=version)
-            claimed = True
+            audit.start()
 
-        code = -1
+        code = None
         try:
             result = _exchange(self.config, trust, command, before_send=claim)
             code = result.exit_code
@@ -80,8 +80,4 @@ class Executor:
                 raise SSHError("Нет кода завершения операции")
             return code
         finally:
-            if claimed:
-                with connection(self.path, write=True) as db:
-                    record(db, task, "ops", "command", command, version=version, exit_code=code,
-                           details={"tool": "service_operation", "args": {
-                               "manager": op.manager, "name": op.name, "verb": op.verb}})
+            audit.finish(code)

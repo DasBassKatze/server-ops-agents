@@ -66,7 +66,10 @@ def test_real(tmp_path, monkeypatch):
             patch.setattr(worker.verify, "check", Mock(return_value=Verdict(False, "Сбой проверки")))
             assert worker.step() and tasks.status(task)[0]["state"] == "investigating"
         assert worker.step() and tasks.status(task)[0]["state"] == "verifying"
-        assert worker.step()
+        with monkeypatch.context() as patch:
+            for name in ("matches", "digest_tables", "ledger_test"):
+                patch.setattr(sql, name, Mock(side_effect=AssertionError(name)))
+            assert worker.step()
         print(tasks.status(task))
         assert tasks.status(task)[0]["state"]=="done"
         with connection(path) as db:
@@ -91,6 +94,15 @@ def test_real(tmp_path, monkeypatch):
     assert tasks.status(task)[0]["state"]=="awaiting_approval", tasks.status(task)
     tasks.approve(task)
     execute(task)
+    with connection(path) as db:
+        approved = Plan.load(db.execute("SELECT body FROM plans WHERE task=?", (task,)).fetchone()[0])
+    # Подмена получателя не меняет ни сумму, ни количество записей.
+    op_id = json.loads(approved.change)["operations"][0]
+    for recipient in (2, 1):
+        cmd = (f"sudo -n -u postgres -- psql -X -d {DB} -c "
+               f"\"UPDATE bonus_transactions SET user_id={recipient} WHERE operation_id='{op_id}'\"")
+        assert pg.remote(task, target, cmd, cmd).exit_code == 0
+        assert worker.verify.check(task, "", approved).passed == (recipient == 1)
     worker.ops = ops
     with pytest.raises(sql.Unclear):
         pg.prepare(task,Plan("x","x","x",target,"tmp","x"),DELETE|{"unlinked":False},
@@ -98,6 +110,10 @@ def test_real(tmp_path, monkeypatch):
     task = prepare(DELETE)
     assert ops.investigate.return_value.count == 10
     execute(task)
+    cmd = (f"sudo -n -u postgres -- psql -X -d {DB} -c "
+           "\"UPDATE orders SET amount=amount+1 WHERE id=(SELECT min(id) FROM orders)\"")
+    assert pg.remote(task, target, cmd, cmd).exit_code == 0
+    assert not worker.verify.check(task, "", ops.investigate.return_value).passed
     with connection(path) as db:
         for request, method in (("Удалить пользователей", "delete"), ("Начислить бонусы", "ledger")):
             hints = memory.recall(db, target, task + 1, request)
@@ -148,7 +164,7 @@ def test_real_direct(tmp_path, monkeypatch):
     assert worker.step()
     assert tasks.status(task)[0]["state"] == "investigating"
     assert pg.query(task,target,database,"SELECT sum(balance) FROM accounts")=="111"
-    assert not pg.verify(task,old).passed
+    assert not VerifyAgent(config,path).check(task,"",old).passed
     with connection(path) as db:
         assert db.execute("SELECT result FROM operations WHERE task=?",(task,)).fetchone()[0]=="ROLLBACK"
         hints = memory.recall(db, target, task + 1, "Начисли бонусы")
@@ -208,7 +224,7 @@ def test_backup_failure_prevents_write(tmp_path,monkeypatch):
     pg = Postgres(config,path)
     ops = Mock()
     change = dict(database="shop",table="users",tables=["users"],kind="delete",rows=[{"id":1}],
-                  before="1"*64,after="2"*64)
+                  verification={"tables":{}}, before="1"*64,after="2"*64)
     ops.investigate.return_value = Plan("test","delete","loss","target","test","test",True,1,
                                        ("example",),"restore",change=json.dumps(change))
     tasks = Tasks(path)

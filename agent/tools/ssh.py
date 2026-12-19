@@ -8,7 +8,7 @@ from threading import Timer
 
 import paramiko
 
-from agent.journal import record
+from agent.journal import record, CommandAudit
 from agent.redact import mask
 from agent.storage import DATABASE, connection
 from agent.tasks import task_row
@@ -187,7 +187,10 @@ class Diagnostics:
             row = task_row(db, self.task)
             if row["state"] in ("failed", "done"):
                 raise ValueError("Задача закрыта")
-        code = -1
+        audit = CommandAudit(self.path, self.task, self.actor, description,
+                             tool=tool, args=safe_args(tool, args))
+        audit.start()
+        code = None
         error = None
         try:
             result = _exchange(self.config, _Trust(self.path, self.config), command)
@@ -207,11 +210,5 @@ class Diagnostics:
         except (EOFError, OSError, paramiko.SSHException):
             error = SSHError("Не удалось установить SSH-соединение либо связь потеряна")
         finally:
-            if code == -1:
-                description += f" [код сервера неизвестен: {error or 'сбой транспорта'}]"
-            with connection(self.path, write=True) as db:
-                record(db, self.task, self.actor, "command", description, exit_code=code,
-                       version=row["version"] or None,
-                       details={"tool": tool, "args": safe_args(tool, args),
-                                "summary": summary(tool, result) if code != -1 else {"error": "ssh"}})
+            audit.finish(code, summary(tool, result) if code is not None else {"error": "ssh"})
         raise error

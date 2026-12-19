@@ -131,8 +131,12 @@ def test_transport_errors_logged_once(api, exception, monkeypatch):
         api.run("os")
     assert "hidden123" not in str(err.value)
     with connection(api.path) as db:
-        event, = db.execute("SELECT * FROM events WHERE type='command'")
-        assert event["exit_code"] == -1 and "hidden123" not in event["content"]
+        events = db.execute("SELECT * FROM events WHERE details IS NOT NULL ORDER BY id").fetchall()
+        intent, unknown = [json.loads(e["details"]) for e in events]
+        assert intent["command_id"] == unknown["command_id"]
+        assert [intent["phase"], unknown["phase"]] == ["intent", "unknown"]
+        assert all(e["type"] == "result" and e["exit_code"] is None
+                   and "hidden123" not in e["content"] for e in events)
 
 
 def test_audit(api, tmp_path):
@@ -168,7 +172,7 @@ def test_migration_from_v1(tmp_path):
     initialize(path)
     assert Tasks(path).status(task)[0]["state"] == "investigating"
     with connection(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
         assert not db.execute("SELECT * FROM ssh_hosts").fetchall()
 
 
@@ -236,7 +240,9 @@ def test_minimal_summaries_and_invalid_args(api, tmp_path, monkeypatch):
     file = tmp_path / "diagnostics.jsonl"
     Journal(api.path, file).flush()
     assert "hidden123" not in file.read_text() and "example.com" not in file.read_text()
-    _, services, logs, preview, rejected = map(json.loads, file.read_text().splitlines())
+    _, services, logs, preview, rejected = [
+        e for e in map(json.loads, file.read_text().splitlines())
+        if e.get("details", {}).get("phase") != "intent"]
     assert services["details"]["summary"]["states"] == {"RUNNING": 1}
     for event in (logs, preview):
         assert event["details"]["summary"] == {"lines": 2, "truncated": True}

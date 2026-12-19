@@ -65,7 +65,7 @@ def initialize(path=DATABASE):
                 PRAGMA user_version=3;
                 COMMIT;
             """)
-        elif version not in (3, 4):
+        elif version not in (3, 4, 5):
             raise RuntimeError("Неизвестная версия схемы SQLite")
     if version < 4:
         with connection(path, write=True) as db:
@@ -80,3 +80,8 @@ def initialize(path=DATABASE):
                 )
             """)
             db.execute("PRAGMA user_version=4")
+    if version < 5:
+        with connection(path, write=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS pending_commands "
+                       "(event_id INTEGER PRIMARY KEY REFERENCES events(id))")
+            db.execute("PRAGMA user_version=5")

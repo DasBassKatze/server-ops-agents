@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from agent.journal import CommandAudit
 from agent.models import Conflict, Plan, Verdict
 from agent.orchestrator import Orchestrator
 from agent.pgexecutor import Postgres
@@ -26,7 +27,7 @@ def scenario(tmp_path):
     def start(kind="credit"):
         task = tasks.ask(kind)
         change = dict(database="shop", table="accounts", tables=["accounts"], kind=kind,
-                      rows=[{"id": 1}], before="1"*64, after="2"*64, amount=10, balance="balance")
+                      rows=[{"id": 1}], verification={"tables":{}}, before="1"*64, after="2"*64, amount=10, balance="balance")
         plan = Plan("test",kind,"risk","target","test","test",True,1,("example",),"restore",
                     change=json.dumps(change))
         ops.investigate.return_value = plan
@@ -49,8 +50,13 @@ def test_lost_commit(scenario, kind, result, crash):
     def query(t, target, database, sql, *, claim=None, **kw):
         if claim:
             claim()
+            audit = CommandAudit(pg.path, task, "ops", "psql")
+            audit.start()
             writes.append(sql)
-            raise SystemExit if crash else EOFError
+            if crash:
+                raise SystemExit
+            audit.finish(None)
+            raise EOFError
         if "SELECT CASE WHEN" in sql:
             assert "'expected'" in sql and "'original'" in sql
             if result == "unavailable":
@@ -66,6 +72,14 @@ def test_lost_commit(scenario, kind, result, crash):
         assert worker.step()
     worker = Orchestrator(pg.path, ops=ops, postgres=pg, verify=verify)
     worker.recover()
+    worker.recover()
+    with connection(pg.path) as db:
+        pair = db.execute("SELECT details,exit_code FROM events WHERE "
+                          "json_extract(details,'$.command_id') IS NOT NULL ORDER BY id").fetchall()
+        details = [json.loads(e["details"]) for e in pair]
+        assert [d["phase"] for d in details] == ["intent", "unknown"]
+        assert details[0]["command_id"] == details[1]["command_id"]
+        assert all(e["exit_code"] is None for e in pair)
     assert tasks.status(task)[0]["state"] == "verifying"
     assert worker.step() and not worker.step()
     assert tasks.status(task)[0]["state"] == ("done" if result == "expected" else "failed")
