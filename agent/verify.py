@@ -1,17 +1,12 @@
-"""Независимая проверка локальной доступности сайта без изменения сервера."""
+"""Независимая проверка службы и локальной доступности приложения."""
 import re
 
-from agent.models import NoChanges, Verdict
-from agent.storage import DATABASE, connection
+from agent.models import NoChanges, Plan, Verdict
+from agent.services import Verb, observe
+from agent.storage import DATABASE
+from agent.tools.ssh import identity
 from agent.tools import Diagnostics, SSHError
 from agent.tools.summary import http_status, nginx_count
-
-
-def identity(path, config):
-    with connection(path) as db:
-        row = db.execute("SELECT fingerprint FROM ssh_hosts WHERE host=? AND port=?",
-                         (config.host.lower(), config.port)).fetchone()
-    return f"{config.host}:{config.port} {row[0]}" if row else None
 
 
 def web_diagnostic(request):
@@ -57,7 +52,27 @@ def assess(request, sources, observations, target):
 
 class VerifyAgent:
     def __init__(self, config, path=DATABASE):
+        from agent.pgexecutor import Postgres
+        self.postgres = Postgres(config, path)
         self.config, self.path = config, path
+
+    def check(self, task: int, request: str, plan: Plan) -> Verdict:
+        if plan.data_change and plan.change:
+            return self.postgres.verify(task, plan)
+        op = plan.operation
+        if not op or not op.allowed() or plan.target != identity(self.path, self.config):
+            return Verdict(False, "Verify не подтвердил сервер или политику проверки службы.")
+        probe = Diagnostics(task, self.config, path=self.path, actor="verify")
+        try:
+            fresh = observe(probe, op)
+        except (SSHError, ValueError):
+            return Verdict(False, "Verify не получил достоверные данные о службе и приложении.")
+        passed = fresh.running and fresh.curl == 0 and fresh.http is not None and 200 <= fresh.http < 300
+        message = (f"Verify — {op.manager} / {op.name} — {fresh.state}, PID {fresh.pid}. "
+                   f"{op.endpoint.describe()} — HTTP {fresh.http or 'нет ответа'}, curl {fresh.curl}.")
+        if op.verb == Verb.RESTART and fresh.pid == plan.before.pid:
+            return Verdict(False, message + " Смена PID после restart не подтверждена.")
+        return Verdict(passed, message + (" Проверка пройдена." if passed else " Проверка не пройдена."))
 
     def check_no_changes(self, task, request, target, insecure):
         if not web_diagnostic(request) or not target or target != identity(self.path, self.config):

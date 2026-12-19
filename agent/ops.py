@@ -2,6 +2,7 @@
 import hashlib
 import json
 from collections import Counter
+from dataclasses import asdict
 from pathlib import Path
 
 from agent.functions import schemas
@@ -10,9 +11,13 @@ from agent.llm import OpsError
 from agent.models import Plan, Question
 from agent.redact import mask
 from agent.storage import connection
-from agent.tools import Diagnostics, SSHError
+from agent.tools import Diagnostics, Result, SSHError
+from agent.services import Endpoint, ServiceOperation, managed_services, snapshot
 from agent.tools.summary import safe_args
-from agent.verify import assess, identity
+from agent.tools.ssh import identity
+from agent.verify import assess
+from agent.pgexecutor import Postgres
+from agent.pgchange import Unclear
 
 PROMPT = Path(__file__).with_name("prompts").joinpath("ops.md").read_text()
 TOOLS = schemas()
@@ -125,10 +130,41 @@ def evidence_for(args, observations):
             raise ValidationError("Цитата короче трёх символов или отсутствует в наблюдении")
         sources[i] = obs
         evidence.append(f"{obs['name']} [{i}] — {quote}")
-    if len({s["name"] for s in sources.values()}) < 2 or not any(
+    # Для остановленного приложения supervisorctl status может вернуть 3, а curl — 7.
+    # Оба ответа разбираются по строгому формату в service_plan.
+    service = args.get("kind") == "service"
+    if len({s["name"] for s in sources.values()}) < 2 or not service and not any(
             s["exit_code"] == 0 and s["name"] != "logs" for s in sources.values()):
         raise ValidationError("Нужны два разных инструмента и одна успешная проверка кроме logs")
     return sources, tuple(evidence)
+
+
+def service_plan(raw, observations, sources):
+    try:
+        op = ServiceOperation.select(raw)
+    except (ValueError, TypeError):
+        raise ValidationError("Недопустимая операция или служба вне списка разрешений") from None
+    status = response = None
+    for i, obs in observations.items():
+        params = obs["args"]
+        if obs["name"] == "service" and params == {"name": op.name, "manager": op.manager}:
+            status = i
+        if obs["name"] == "web" and Endpoint(**params) == op.endpoint:
+            response = i
+    if status not in sources or response not in sources:
+        raise ValidationError("Нужны последние service и web для выбранной службы и её контрольного адреса")
+
+    def result(i):
+        obs = observations[i]
+        return Result(obs["exit_code"], obs["stdout"], obs["stderr"], obs["truncated"])
+
+    try:
+        before = snapshot(op, result(status), result(response))
+    except ValueError:
+        raise ValidationError("Нет устойчивого состояния службы или результата проверки приложения") from None
+    if not before.supports(op.verb):
+        raise ValidationError("Действие несовместимо с текущим состоянием службы или возможностью reload")
+    return op, before
 
 
 def propose(args, observations, target):
@@ -136,6 +172,8 @@ def propose(args, observations, target):
     data = args["kind"] == "data"
     extra = {}
     if data:
+        if "operation" in args:
+            raise ValidationError("Нельзя смешивать операцию службы и изменение данных")
         if type(args.get("selection_id")) is not int or args["selection_id"] not in sources:
             raise ValidationError("Нет ссылки на выбранный preview")
         extra = selection(args["selection_id"], observations)
@@ -143,14 +181,17 @@ def propose(args, observations, target):
         if not any(o["name"] in METADATA and not o["exit_code"]
                    and relation(o["args"]) == relation(chosen["args"]) for o in sources.values()):
             raise ValidationError("Нет ссылки на метаданные выбранной таблицы")
-    elif (args["kind"] != "service" or "selection_id" in args
-          or any(s["name"] == "preview" for s in sources.values())
-          or not any(s["name"] in {"web", "nginx", "service", "postgres", "supervisor_services",
-                                   "systemd_services", "processes", "disk", "memory", "listeners"}
-                     for s in sources.values())):
-        raise ValidationError("Неверный тип плана или нет свидетельств о состоянии сервиса")
-    fingerprint = hashlib.sha256(dump([target, sources]).encode()).hexdigest()
+        fingerprint = hashlib.sha256(dump([target, sources]).encode()).hexdigest()
+    elif (args["kind"] == "service" and "mutation" not in args and "selection_id" not in args
+          and not any(s["name"] == "preview" for s in sources.values())):
+        op, before = service_plan(args.get("operation"), observations, sources)
+        extra = {"operation": op, "before": before}
+        fingerprint = before.fingerprint(target, op)
+    else:
+        raise ValidationError("Неверный тип плана")
     fields = {k: text(args[k]) for k in ("diagnosis", "rationale", "action", "risk", "rollback", "check")}
+    if not data:
+        fields["action"] = op.describe()
     return Plan(**fields, target=target, fingerprint=fingerprint,
                 evidence=evidence, data_change=data, **extra)
 
@@ -175,7 +216,8 @@ class OpsAgent:
         limits = self.client.limits
         dialog = [{"type": e["type"], "content": mask(e["content"])} for e in history
                   if e["type"] in ("reply", "question", "rejection", "plan", "verify")]
-        messages = [{"role": "system", "content": PROMPT},
+        policy = {k: asdict(v) for k, v in managed_services().items()}
+        messages = [{"role": "system", "content": PROMPT + "\nРазрешённые службы и параметры web — " + dump(policy)},
                     {"role": "user", "content": dump({"request": mask(request), "dialog": dialog[-8:]})}]
         observations, seen = {}, set()
         repetitions = Counter()
@@ -192,7 +234,15 @@ class OpsAgent:
                     if not observations:
                         raise InvalidCall("Нет наблюдений текущего исследования", name, args)
                     if name == "submit_plan":
-                        return propose(args, observations, self._target())
+                        plan = propose(args, observations, self._target())
+                        if not plan.data_change:
+                            return plan
+                        preview = observations[args["selection_id"]]["args"]
+                        try:
+                            return Postgres(self.config, self.client.path).prepare(
+                                task, plan, args.get("mutation"), preview)
+                        except Unclear as exc:
+                            return Question(str(exc))
                     if any(e["type"] in ("plan", "reply") for e in history):
                         raise InvalidCall("Требуется учесть план или уточнения оператора", name, args)
                     sources, _ = evidence_for(args, observations)

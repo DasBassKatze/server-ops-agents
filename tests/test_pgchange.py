@@ -1,0 +1,184 @@
+import os
+import json
+from pathlib import Path
+from unittest.mock import Mock
+import pytest
+
+from agent import pgchange as sql
+from agent.models import Plan
+from agent.llm import Limits
+from agent.ops import OpsAgent
+from agent.orchestrator import Orchestrator
+from agent.pgexecutor import Postgres
+from agent.storage import connection, initialize
+from agent.tasks import Tasks
+from agent.tools import SSHConfig
+from agent.verify import VerifyAgent
+
+
+CREDIT = dict(kind="credit", amount=10, balance="bonus_balance", ids=[1,2])
+DELETE = dict(kind="delete", unlinked=True)
+DB = "ops_tmp_6814"
+
+
+@pytest.mark.parametrize("spec", [
+    CREDIT | {"amount": 0}, CREDIT | {"amount": True}, CREDIT | {"ids":[1,1]},
+    CREDIT | {"ids":["1);DELETE FROM users"]}, CREDIT | {"balance":"id"},
+    CREDIT | {"amount":-1}, CREDIT | {"sql":"select 1"}, DELETE | {"unlinked":1},
+    DELETE | {"where":"true"}, {"kind":"drop"},
+])
+def test_bad_spec(spec):
+    meta = {"users":dict(ok=True, cols={"id":23,"bonus_balance":20}, constraints=["PRIMARY KEY (id)"],
+                         triggers=None, refs=None)}
+    with pytest.raises(sql.Unclear):
+        sql.specification("app","users",spec,meta)
+
+
+@pytest.mark.skipif(not os.getenv("PG_TEST_KEY"),reason="Нужна временная копия БД")
+def test_real(tmp_path, monkeypatch):
+    path = tmp_path / "test.db"
+    initialize(path)
+    config = SSHConfig("target","ops",Path("/run/lab-client/id_ed25519"))
+    with connection(path,write=True) as db:
+        db.execute("INSERT INTO ssh_hosts(host,port,fingerprint) VALUES ('target',22,?)",(os.environ["PG_TEST_KEY"],))
+    target = "target:22 "+os.environ["PG_TEST_KEY"]
+    pg = Postgres(config,path)
+    ops = Mock()
+    worker = Orchestrator(path,ops=ops,postgres=pg,verify=VerifyAgent(config,path))
+    tasks = Tasks(path)
+
+    def prepare(spec, name="users"):
+        task = tasks.ask("Тест копии")
+        plan = Plan("тест","тест","риск",target,"tmp","баланс",True,1,("пример",),"дамп")
+        preview = dict(database=DB,table=name,equals={"is_test":True},columns=["id"])
+        ops.investigate.return_value = pg.prepare(task,plan,spec,preview)
+        assert worker.step()
+        assert tasks.status(task)[0]["state"]=="awaiting_approval"
+        tasks.approve(task)
+        return task
+
+    def execute(task):
+        assert worker.step()
+        print(tasks.status(task))
+        assert tasks.status(task)[0]["state"]=="verifying"
+        assert worker.step()
+        print(tasks.status(task))
+        assert tasks.status(task)[0]["state"]=="done"
+        with connection(path) as db:
+            print(db.execute("SELECT backup_ref FROM operations WHERE task=?",(task,)).fetchone()[0])
+
+    # Настоящий цикл Ops, только ответы модели заданы тестом.
+    def call(i, name, args):
+        return {"id":str(i),"type":"function","function":{"name":name,"arguments":json.dumps(args)}}
+    client = Mock(path=path, limits=Limits())
+    rel = {"database":DB,"table":"users"}
+    proposal = dict(kind="data",selection_id=5,mutation=CREDIT,diagnosis="Бонусы",action="Начислить",
+                    rationale="По списку",risk="Повтор",rollback="Дамп",check="Сверка",
+                    evidence=[dict(observation=1,quote="bonus_balance"),dict(observation=5,quote="__matched")])
+    client.complete.side_effect = [
+        {"tool_calls":[call(i,n,rel) for i,n in enumerate(("columns","constraints","foreign_keys","triggers"),1)]},
+        {"tool_calls":[call(5,"preview",dict(rel,columns=["id","bonus_balance"],equals={"id":1}))]},
+        {"tool_calls":[call(6,"submit_plan",proposal)]},
+    ]
+    worker.ops = OpsAgent(client,config)
+    task = tasks.ask("Начисли по 10 для 1 и 2")
+    assert worker.step()
+    assert tasks.status(task)[0]["state"]=="awaiting_approval", tasks.status(task)
+    tasks.approve(task)
+    execute(task)
+    worker.ops = ops
+    with pytest.raises(sql.Unclear):
+        pg.prepare(task,Plan("x","x","x",target,"tmp","x"),DELETE|{"unlinked":False},
+                   dict(database=DB,table="users",equals={"is_test":True},columns=["id"]))
+    task = prepare(DELETE)
+    assert ops.investigate.return_value.count == 10
+    execute(task)
+
+
+@pytest.mark.skipif(not os.getenv("PG_TEST_KEY"),reason="Нужна временная БД прямых начислений")
+def test_real_direct(tmp_path, monkeypatch):
+    path = tmp_path / "direct.db"
+    initialize(path)
+    config = SSHConfig("target","ops",Path("/run/lab-client/id_ed25519"))
+    with connection(path,write=True) as db:
+        db.execute("INSERT INTO ssh_hosts(host,port,fingerprint) VALUES ('target',22,?)",(os.environ["PG_TEST_KEY"],))
+    target = "target:22 "+os.environ["PG_TEST_KEY"]
+    pg = Postgres(config,path)
+    ops = Mock()
+    worker = Orchestrator(path,ops=ops,postgres=pg,verify=VerifyAgent(config,path))
+    tasks = Tasks(path)
+    database = "ops_direct_6814"
+    preview = dict(database=database,table="accounts",equals={"id":1},columns=["id","balance"])
+
+    def approve():
+        task = tasks.ask("Начисли по 10 для 1 и 2")
+        plan = Plan("тест","тест","риск",target,"tmp","баланс",True,1,("пример",),"дамп")
+        ops.investigate.return_value = pg.prepare(task,plan,CREDIT|{"balance":"balance"},preview)
+        assert worker.step()
+        tasks.approve(task)
+        return task
+
+    task = approve()
+    assert worker.step() and worker.step()
+    assert tasks.status(task)[0]["state"]=="done"
+    assert pg.query(task,target,database,"SELECT sum(balance) FROM accounts")=="110"
+    old = ops.investigate.return_value
+    task = approve()
+    backup = pg.backup
+
+    def concurrent(*args):
+        ref = backup(*args)
+        cmd = "sudo -n -u postgres -- psql -X -d ops_direct_6814 -c 'UPDATE accounts SET balance=51 WHERE id=3'"
+        assert pg.remote(task,target,cmd,cmd).exit_code == 0
+        return ref
+
+    monkeypatch.setattr(pg,"backup",concurrent)
+    assert worker.step()
+    assert tasks.status(task)[0]["state"] == "investigating"
+    assert pg.query(task,target,database,"SELECT sum(balance) FROM accounts")=="111"
+    assert not pg.verify(task,old).passed
+    with connection(path) as db:
+        assert db.execute("SELECT result FROM operations WHERE task=?",(task,)).fetchone()[0]=="ROLLBACK"
+    print("Контрольное начисление +20, конкурентная запись +1, повторное начисление отменено")
+
+
+def test_unknown_trigger_and_ambiguous_balance():
+    info = dict(ok=True,cols={"id":23,"bonus_balance":20,"points":20},
+                constraints=["PRIMARY KEY (id)"],triggers=None,refs=None)
+    with pytest.raises(sql.Unclear,match="несколько"):
+        sql.specification("shop","users",CREDIT,{"users":info})
+    del info["cols"]["points"]
+    info["refs"] = [["history","user_id",1,"id"]]
+    history = dict(info,refs=None,triggers=[["O",5,"AFTER INSERT","unknown",False,None,"plpgsql"]])
+    with pytest.raises(sql.Unclear,match="пересчёта"):
+        sql.specification("shop","users",CREDIT,{"users":info,"history":history})
+
+
+@pytest.mark.parametrize("value",["' OR TRUE --","x; DROP TABLE users",None,{},["x"]])
+def test_bad_filter(value):
+    with pytest.raises(sql.Unclear):
+        sql.predicate(dict(kind="delete",equals={"id":value}))
+
+
+def test_backup_failure_prevents_write(tmp_path,monkeypatch):
+    from agent.llm import OpsError
+    path = tmp_path / "test.db"
+    initialize(path)
+    config = SSHConfig("target","ops",Path("/tmp/key"))
+    pg = Postgres(config,path)
+    ops = Mock()
+    change = dict(database="shop",table="users",tables=["users"],kind="delete",rows=[{"id":1}],
+                  before="1"*64,after="2"*64)
+    ops.investigate.return_value = Plan("test","delete","loss","target","test","test",True,1,
+                                       ("example",),"restore",change=json.dumps(change))
+    tasks = Tasks(path)
+    task = tasks.ask("test")
+    worker = Orchestrator(path,ops=ops,postgres=pg,verify=VerifyAgent(config,path))
+    worker.step()
+    tasks.approve(task)
+    monkeypatch.setattr(pg,"query",Mock(return_value="t"))
+    monkeypatch.setattr(pg,"backup",Mock(side_effect=OpsError("Ошибка бэкапа")))
+    worker.step()
+    assert tasks.status()[0]["state"]=="failed" and pg.query.call_count==1
+    with connection(path) as db:
+        assert not db.execute("SELECT * FROM operations").fetchall()

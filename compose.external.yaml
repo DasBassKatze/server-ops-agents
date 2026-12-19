@@ -3,6 +3,7 @@ services:
   agent:
     volumes: !override
       - agent_data:/var/lib/agent
+      - agent_backups:/var/backups/agent
       - agent_journal:/var/log/agent
       - type: bind
         source: ${SSH_KEY_FILE:?Укажите путь к приватному ключу на хосте}
@@ -11,4 +12,5 @@ services:
         bind:
           create_host_path: false
     environment:
+      MANAGED_SERVICES: "${MANAGED_SERVICES-}"
       TARGET_SSH_KEY: /run/secrets/target_ssh_key

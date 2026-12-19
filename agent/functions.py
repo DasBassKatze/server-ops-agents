@@ -60,6 +60,15 @@ def schemas():
                           {"evidence": evidence}, ("evidence",)))
     tools.append(function("ask_human", "Уточнить задачу", {"question": TEXT}, ("question",)))
     tools.append(function("submit_plan", "Предложить план без исполнения", {
+        "mutation": {"type": "object", "additionalProperties": False, "required": ["kind"],
+                     "properties": {"kind": enum("delete", "credit"), "unlinked": {"type":"boolean"},
+                                    "ids": {"type":"array", "items":integer(1, 2**63-1),
+                                            "minItems":1, "maxItems":100, "uniqueItems":True},
+                                    "amount":integer(1,2**31-1), "balance":TEXT}},
+        "operation": {"type": "object", "properties": {
+            "manager": enum("systemd", "supervisor"), "name": TEXT,
+            "verb": enum("start", "restart", "reload")},
+            "required": ["manager", "name", "verb"], "additionalProperties": False},
         "kind": enum("service", "data"), "selection_id": integer(1, 100),
         "diagnosis": TEXT, "rationale": TEXT, "action": TEXT, "risk": TEXT,
         "rollback": TEXT, "check": TEXT,

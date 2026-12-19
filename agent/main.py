@@ -6,6 +6,8 @@ from threading import Event
 
 from agent.llm import Client, OpsError
 from agent.ops import OpsAgent
+from agent.executor import Executor
+from agent.services import managed_services
 from agent.verify import VerifyAgent
 from agent.tools import SSHConfig
 from agent.journal import Journal
@@ -21,18 +23,21 @@ def main():
     with DATABASE.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         initialize()
-        reviewer = None
+        reviewer = executor = None
         try:
             config = SSHConfig.from_env()
+            managed_services()
             reviewer = VerifyAgent(config)
+            executor = Executor(config)
             ops = OpsAgent(Client.from_env(), config)
         except OpsError as exc:
             logging.warning("%s", exc)
             ops = None
         except (ValueError, KeyError):
-            logging.warning("Некорректная конфигурация SSH. Ops приостановлен.")
+            logging.warning("Некорректная конфигурация SSH или MANAGED_SERVICES. Проверьте параметры.")
             ops = None
-        worker = Orchestrator(ops=ops, reviewer=reviewer)
+        worker = Orchestrator(ops=ops, reviewer=reviewer, verify=reviewer, executor=executor,
+                              postgres=reviewer.postgres if reviewer else None)
         journal = Journal()
         recovering = True
         while True:

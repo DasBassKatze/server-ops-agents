@@ -1,6 +1,8 @@
 import time
 from typing import Protocol
 
+from agent.executor import Executor, Stale
+from agent.pgexecutor import Postgres
 from agent.llm import OpsError
 from agent.journal import record
 from agent.models import Conflict, NoChanges, Plan, Question, State, Verdict, digest, required
@@ -12,7 +14,7 @@ class Ops(Protocol):
     def investigate(self, task: int, request: str, history: list[dict]) -> Question | Plan | NoChanges: ...
 
 
-class Executor(Protocol):
+class DataExecutor(Protocol):
     """Доверенный исполнитель обязан также проверять условия в момент записи."""
     def fingerprint(self, plan: Plan) -> str: ...
     def verified_backup(self, plan: Plan) -> str: ...
@@ -20,7 +22,7 @@ class Executor(Protocol):
 
 
 class Verify(Protocol):
-    def check(self, request: str, plan: Plan) -> Verdict: ...
+    def check(self, task: int, request: str, plan: Plan) -> Verdict: ...
 
 
 class DiagnosticVerify(Protocol):
@@ -30,7 +32,10 @@ class DiagnosticVerify(Protocol):
 class Orchestrator:
     def __init__(self, path=DATABASE, *, ops: Ops | None = None,
                  executor: Executor | None = None, verify: Verify | None = None,
-                 reviewer: DiagnosticVerify | None = None, ttl=900):
+                 reviewer: DiagnosticVerify | None = None,
+                 data_executor: DataExecutor | None = None, postgres: Postgres | None = None, ttl=900):
+        self.postgres = postgres
+        self.data_executor = data_executor
         self.reviewer = reviewer
         self.path = path
         self.ops, self.executor, self.verify = ops, executor, verify
@@ -46,7 +51,7 @@ class Orchestrator:
         handlers = {}
         if self.ops is not None:
             handlers[State.INVESTIGATING] = self._investigate
-        if self.executor is not None and self.verify is not None:
+        if (self.executor or self.data_executor or self.postgres) and self.verify is not None:
             handlers[State.EXECUTING] = self._execute
         if self.verify is not None or self.reviewer is not None:
             handlers[State.VERIFYING] = self._verify
@@ -123,12 +128,39 @@ class Orchestrator:
         with connection(self.path) as db:
             stored = current_plan(db, row, approved=True)
         plan = Plan.load(stored["body"])
+        if plan.change and plan.data_change and self.postgres:
+            try:
+                applied = self.postgres.execute(task, version, plan)
+            except Stale as exc:
+                with connection(self.path, write=True) as db:
+                    invalidate(db, row, str(exc))
+                return
+            if applied:
+                self._completed(row, "Транзакция PostgreSQL подтверждена.")
+            else:
+                with connection(self.path, write=True) as db:
+                    db.execute("UPDATE operations SET state='completed',result='ROLLBACK' "
+                               "WHERE task=? AND version=? AND state='started'", (task,version))
+                    invalidate(db, row, "Транзакция отменена из-за расхождения или блокировки.")
+            return
+        if plan.operation is not None and self.executor is not None:
+            try:
+                code = self.executor.execute(task, version, plan)
+            except Stale as exc:
+                with connection(self.path, write=True) as db:
+                    invalidate(db, row, str(exc))
+                return
+            result = f"{plan.operation.describe()} — код завершения {code}."
+            self._completed(row, result, failed=code != 0)
+            return
+        if not plan.data_change or self.data_executor is None:
+            raise OpsError("Для этого типа плана нет исполнителя. Изменения не отправлены.")
         valid = (time.time() < stored["expires_at"] and
-                 self.executor.fingerprint(plan) == plan.fingerprint)
+                 self.data_executor.fingerprint(plan) == plan.fingerprint)
         backup = None
         if valid and plan.data_change:
-            backup = required(self.executor.verified_backup(plan))
-            valid = self.executor.fingerprint(plan) == plan.fingerprint
+            backup = required(self.data_executor.verified_backup(plan))
+            valid = self.data_executor.fingerprint(plan) == plan.fingerprint
         with connection(self.path, write=True) as db:
             fresh = task_row(db, task)
             if fresh["revision"] != row["revision"]:
@@ -139,11 +171,20 @@ class Orchestrator:
                 return
             db.execute("INSERT INTO operations(task,version,state,backup_ref) VALUES (?,?,'started',?)",
                        (task, version, backup))
-        result = required(self.executor.execute(plan))
+        self._completed(row, required(self.data_executor.execute(plan)))
+
+    def _completed(self, row, result, *, failed=False):
+        task, version = row["id"], row["version"]
         with connection(self.path, write=True) as db:
-            db.execute("UPDATE operations SET state='completed',result=? WHERE task=? AND version=?",
-                       (result, task, version))
-            move(db, row, State.VERIFYING, "Операция выполнена. Требуется проверка Verify.")
+            changed = db.execute(
+                "UPDATE operations SET state='completed',result=? WHERE task=? AND version=? AND state='started'",
+                (result, task, version))
+            if changed.rowcount != 1:
+                raise Conflict("Нет начатой операции")
+            if failed:
+                move(db, row, State.FAILED, result + " Проверьте состояние вручную. Автоповтор запрещён.")
+            else:
+                move(db, row, State.VERIFYING, "Операция выполнена. Требуется проверка Verify.")
             record(db, task, "ops", "result", result, version=version)
 
     def _verify_operation(self, row):
@@ -154,7 +195,7 @@ class Orchestrator:
                 (row["id"], row["version"]),
             ).fetchone():
                 raise Conflict("Нет результата исполнения")
-        return self.verify.check(row["request"], Plan.load(plan["body"]))
+        return self.verify.check(row["id"], row["request"], Plan.load(plan["body"]))
 
     def _verify(self, row):
         if row["review_target"] is not None:

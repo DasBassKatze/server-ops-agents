@@ -61,12 +61,12 @@ class Scenario:
         assert plan == self.answer
         return "выполнено"
 
-    def check(self, request, plan):
+    def check(self, task, request, plan):
         self.calls.append("verify")
         return self.verdict
 
     def worker(self, path, **options):
-        return Orchestrator(path, ops=self, executor=self, verify=self, **options)
+        return Orchestrator(path, ops=self, data_executor=self, verify=self, **options)
 
 
 def test_cli_no_agent(cli, path):

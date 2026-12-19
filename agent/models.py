@@ -3,6 +3,8 @@ import json
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 
+from agent.services import ServiceOperation, Snapshot
+
 
 class Conflict(ValueError):
     """Недопустимый запрос либо устаревшее состояние задачи."""
@@ -67,10 +69,19 @@ class Plan:
     rationale: str = ""
     evidence: tuple[str, ...] = ()
     selection: str = ""
+    change: str = ""
+    operation: ServiceOperation | None = None
+    before: Snapshot | None = None
 
     def __post_init__(self):
         for text in (self.diagnosis, self.action, self.risk, self.target, self.fingerprint, self.check):
             required(text)
+        if self.operation is not None or self.before is not None:
+            if (self.data_change or not isinstance(self.operation, ServiceOperation)
+                    or not isinstance(self.before, Snapshot) or not self.before.supports(self.operation.verb)
+                    or self.action != self.operation.describe()
+                    or self.fingerprint != self.before.fingerprint(self.target, self.operation)):
+                raise Conflict("Операция не соответствует плану")
         if type(self.data_change) is not bool:
             raise Conflict("Не указан тип операции")
         if self.data_change:
@@ -86,6 +97,10 @@ class Plan:
             *(f"Наблюдение — {e}" for e in self.evidence),
             f"Обоснование — {self.rationale}", f"Предложение — {self.action}",
         ]
+        if self.operation:
+            lines.extend([f"Исходное состояние — {self.before.state}, PID {self.before.pid}, "
+                          f"HTTP {self.before.http or 'нет ответа'} (curl {self.before.curl})",
+                          f"Контроль приложения — {self.operation.endpoint.describe()}, ожидается HTTP 2xx"])
         if self.data_change:
             lines.extend([
                 f"Выборка — {self.selection}", f"Затронуто записей — {self.count}",
@@ -103,6 +118,9 @@ class Plan:
         fields = json.loads(body)
         fields["examples"] = tuple(fields["examples"])
         fields["evidence"] = tuple(fields.get("evidence", ()))
+        if fields.get("operation") is not None:
+            fields["operation"] = ServiceOperation.load(fields["operation"])
+            fields["before"] = Snapshot(**fields["before"])
         return cls(**fields)
 
 

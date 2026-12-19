@@ -2,7 +2,7 @@ FROM python:3.12-slim AS base
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/opt/agent
 WORKDIR /opt/agent
 RUN groupadd -g 1000 agent && useradd --no-create-home --uid 1000 --gid agent agent \
-    && install -d -m 0700 -o agent -g agent /var/lib/agent /var/log/agent
+    && install -d -m 0700 -o agent -g agent /var/lib/agent /var/log/agent /var/backups/agent
 
 COPY agent/requirements.txt /opt/agent/requirements.txt
 RUN pip install --no-cache-dir --disable-pip-version-check -r requirements.txt

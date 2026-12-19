@@ -38,8 +38,10 @@ def current_plan(db, row, *, approved=False):
     return plan
 
 
-def invalidate(db, row):
+def invalidate(db, row, reason=""):
     message = "План устарел. Требуются повторная диагностика и новое одобрение."
+    if reason:
+        message += " " + reason
     move(db, row, State.INVESTIGATING, message)
     record(db, row["id"], "system", "result", message, version=row["version"])
 

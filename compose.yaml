@@ -7,9 +7,11 @@ services:
     networks: [target_net]
     volumes:
       - agent_data:/var/lib/agent
+      - agent_backups:/var/backups/agent
       - agent_journal:/var/log/agent
       - lab_client_key:/run/lab-client:ro
     environment:
+      MANAGED_SERVICES: "${MANAGED_SERVICES-supervisor:loyalty=https:443:/health:insecure,supervisor:nginx=https:443:/:insecure}"
       LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       POLZA_API_KEY: ${POLZA_API_KEY:-}
@@ -62,6 +64,7 @@ networks:
     external: true
 volumes:
   agent_data:
+  agent_backups:
   agent_journal:
   lab_client_key:
   lab_public_key:

@@ -54,6 +54,13 @@ class Result:
     truncated: bool
 
 
+def identity(path, config):
+    with connection(path) as db:
+        row = db.execute("SELECT fingerprint FROM ssh_hosts WHERE host=? AND port=?",
+                         (config.host.lower(), config.port)).fetchone()
+    return f"{config.host}:{config.port} {row[0]}" if row else None
+
+
 class _Trust(paramiko.MissingHostKeyPolicy):
     def __init__(self, path, config):
         self.path = path
@@ -119,7 +126,7 @@ def _receive(channel, deadline, limit):
         time.sleep(0.01)
 
 
-def _exchange(config, trust, command):
+def _exchange(config, trust, command, *, before_send=None, receiver=None):
     try:
         private = paramiko.PKey.from_path(config.key)
     except (OSError, ValueError, TypeError, paramiko.SSHException, paramiko.UnknownKeyType):
@@ -132,7 +139,6 @@ def _exchange(config, trust, command):
                        auth_timeout=timeout, banner_timeout=timeout, channel_timeout=timeout)
         trust.pin()
         transport = client.get_transport()
-        deadline = time.monotonic() + timeout
         # settimeout сам по себе не прерывает ожидание ответа на запрос exec.
         def interrupt():
             try:
@@ -141,19 +147,22 @@ def _exchange(config, trust, command):
                 pass
 
         timer = Timer(timeout, interrupt)
-        timer.start()
-        try:
-            with transport.open_session(timeout=timeout) as channel:
-                channel.settimeout(timeout)
+        with transport.open_session(timeout=timeout) as channel:
+            channel.settimeout(timeout)
+            if before_send is not None:
+                before_send()
+            deadline = time.monotonic() + timeout
+            timer.start()
+            try:
                 channel.exec_command(command)
                 channel.shutdown_write()
-                return _receive(channel, deadline, config.max_bytes)
-        except (OSError, EOFError, paramiko.SSHException):
-            if time.monotonic() >= deadline:
-                raise TimeoutError from None
-            raise
-        finally:
-            timer.cancel()
+                return (receiver or _receive)(channel, deadline, config.max_bytes)
+            except (OSError, EOFError, paramiko.SSHException):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError from None
+                raise
+            finally:
+                timer.cancel()
 
 
 class Diagnostics:

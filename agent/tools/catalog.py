@@ -23,7 +23,8 @@ def service(name: str, manager: Literal["systemd", "supervisor"] = "systemd") ->
     name = unit(name)
     if manager == "systemd":
         return ("systemctl --no-pager show -p LoadState -p ActiveState -p SubState "
-                f"-p MainPID -p Result -- {name}")
+                "-p MainPID -p Result -p Id -p CanReload -p NeedDaemonReload "
+                f"-p InvocationID -p StateChangeTimestampMonotonic -- {name}")
     if manager == "supervisor":
         return f"sudo -n -- supervisorctl status {name}"
     raise ValueError("Неизвестный менеджер служб")
