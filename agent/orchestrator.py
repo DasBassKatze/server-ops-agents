@@ -1,14 +1,15 @@
 import time
 from typing import Protocol
 
+from agent.llm import OpsError
 from agent.journal import record
-from agent.models import Conflict, Plan, Question, State, Verdict, digest, required
+from agent.models import Conflict, NoChanges, Plan, Question, State, Verdict, digest, required
 from agent.storage import DATABASE, connection
 from agent.tasks import current_plan, invalidate, move, task_row
 
 
 class Ops(Protocol):
-    def investigate(self, request: str, history: list[dict]) -> Question | Plan: ...
+    def investigate(self, task: int, request: str, history: list[dict]) -> Question | Plan | NoChanges: ...
 
 
 class Executor(Protocol):
@@ -22,10 +23,15 @@ class Verify(Protocol):
     def check(self, request: str, plan: Plan) -> Verdict: ...
 
 
+class DiagnosticVerify(Protocol):
+    def check_no_changes(self, task: int, request: str, target: str, insecure: bool) -> Verdict: ...
+
+
 class Orchestrator:
     def __init__(self, path=DATABASE, *, ops: Ops | None = None,
                  executor: Executor | None = None, verify: Verify | None = None,
-                 ttl=900):
+                 reviewer: DiagnosticVerify | None = None, ttl=900):
+        self.reviewer = reviewer
         self.path = path
         self.ops, self.executor, self.verify = ops, executor, verify
         self.ttl = ttl
@@ -42,17 +48,20 @@ class Orchestrator:
             handlers[State.INVESTIGATING] = self._investigate
         if self.executor is not None and self.verify is not None:
             handlers[State.EXECUTING] = self._execute
-        if self.verify is not None:
+        if self.verify is not None or self.reviewer is not None:
             handlers[State.VERIFYING] = self._verify
         if not handlers:
             return False
         with connection(self.path) as db:
             marks = ",".join("?" for _ in handlers)
             row = db.execute(
-                f"""SELECT * FROM tasks WHERE state IN ({marks}) ORDER BY
+                f"""SELECT tasks.*, n.target AS review_target, n.insecure FROM tasks
+                    LEFT JOIN no_changes n ON n.task=tasks.id AND n.revision=tasks.revision
+                    WHERE state IN ({marks}) AND (state!='verifying' OR
+                        CASE WHEN n.task IS NULL THEN ? ELSE ? END) ORDER BY
                     CASE state WHEN 'verifying' THEN 0 WHEN 'executing' THEN 1 ELSE 2 END,
                     updated_at,id LIMIT 1""",
-                tuple(handlers),
+                (*handlers, self.verify is not None, self.reviewer is not None),
             ).fetchone()
         if row is None:
             return False
@@ -61,7 +70,8 @@ class Orchestrator:
         except Exception as exc:
             with connection(self.path, write=True) as db:
                 if task_row(db, row["id"])["revision"] == row["revision"]:
-                    self._fail(db, row, f"Ошибка обработки ({type(exc).__name__}).")
+                    message = str(exc) if isinstance(exc, OpsError) else f"Ошибка обработки ({type(exc).__name__})."
+                    self._fail(db, row, message)
         return True
 
     @staticmethod
@@ -81,11 +91,19 @@ class Orchestrator:
             history = [dict(e) for e in db.execute(
                 "SELECT actor,type,content,version FROM events WHERE task=? ORDER BY id", (task,)
             )]
-        answer = self.ops.investigate(row["request"], history)
+        answer = self.ops.investigate(task, row["request"], history)
         with connection(self.path, write=True) as db:
             if isinstance(answer, Question):
                 move(db, row, State.REPLY, answer.text)
                 record(db, task, "ops", "question", answer.text)
+                return
+            if isinstance(answer, NoChanges):
+                if row["version"] or type(answer.insecure) is not bool:
+                    raise Conflict("Нельзя подменить план проверкой доступности")
+                move(db, row, State.VERIFYING, answer.summary)
+                db.execute("INSERT INTO no_changes(task,revision,target,insecure) VALUES (?,?,?,?)",
+                           (task, row["revision"] + 1, required(answer.target), answer.insecure))
+                record(db, task, "ops", "result", answer.summary)
                 return
             if not isinstance(answer, Plan):
                 raise Conflict("Ожидался вопрос или план")
@@ -95,7 +113,8 @@ class Orchestrator:
             token = digest(task, version, body, expires)
             db.execute("INSERT INTO plans(task,version,body,digest,expires_at) VALUES (?,?,?,?,?)",
                        (task, version, body, token, expires))
-            message = f"План №{version} ({token[:12]})\n{body}"
+            deadline = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expires))
+            message = f"План №{version} ({token[:12]}), действует до {deadline}\n{answer.describe()}"
             move(db, row, State.APPROVAL, message, version=version)
             record(db, task, "ops", "plan", message, version=version)
 
@@ -127,7 +146,7 @@ class Orchestrator:
             move(db, row, State.VERIFYING, "Операция выполнена. Требуется проверка Verify.")
             record(db, task, "ops", "result", result, version=version)
 
-    def _verify(self, row):
+    def _verify_operation(self, row):
         with connection(self.path) as db:
             plan = current_plan(db, row, approved=True)
             if not db.execute(
@@ -135,7 +154,14 @@ class Orchestrator:
                 (row["id"], row["version"]),
             ).fetchone():
                 raise Conflict("Нет результата исполнения")
-        verdict = self.verify.check(row["request"], Plan.load(plan["body"]))
+        return self.verify.check(row["request"], Plan.load(plan["body"]))
+
+    def _verify(self, row):
+        if row["review_target"] is not None:
+            verdict = self.reviewer.check_no_changes(
+                row["id"], row["request"], row["review_target"], bool(row["insecure"]))
+        else:
+            verdict = self._verify_operation(row)
         if not isinstance(verdict, Verdict) or type(verdict.passed) is not bool:
             raise Conflict("Неверный результат проверки")
         with connection(self.path, write=True) as db:

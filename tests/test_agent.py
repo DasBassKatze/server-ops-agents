@@ -45,7 +45,7 @@ class Scenario:
         self.calls = []
         self.verdict = Verdict(True, "Результат подтверждён")
 
-    def investigate(self, request, history):
+    def investigate(self, task, request, history):
         self.history = history
         return self.answer
 
@@ -85,7 +85,7 @@ def test_cli_no_agent(cli, path):
 
 def test_transitions():
     allowed = {
-        "investigating": {"awaiting_approval", "awaiting_reply", "failed"},
+        "investigating": {"awaiting_approval", "awaiting_reply", "verifying", "failed"},
         "awaiting_approval": {"executing", "investigating", "failed"},
         "awaiting_reply": {"investigating", "failed"},
         "executing": {"verifying", "investigating", "failed"},

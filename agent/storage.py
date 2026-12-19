@@ -39,5 +39,44 @@ def initialize(path=DATABASE):
                 PRAGMA user_version=2;
                 COMMIT;
             """)
-        elif version != 2:
+        if version in (0, 1, 2):
+            db.executescript("""
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS llm_calls (
+                    id INTEGER PRIMARY KEY,
+                    task INTEGER NOT NULL REFERENCES tasks(id),
+                    provider TEXT NOT NULL, model TEXT NOT NULL,
+                    started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    finished_at TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    prompt_tokens INTEGER, completion_tokens INTEGER, total_tokens INTEGER,
+                    reserved INTEGER NOT NULL, cost_rub REAL,
+                    cached_tokens INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS llm_task ON llm_calls(task);
+                CREATE VIEW IF NOT EXISTS task_usage AS
+                    SELECT task, provider, model, count(*) AS calls,
+                           sum(prompt_tokens) AS prompt_tokens,
+                           sum(completion_tokens) AS completion_tokens,
+                           sum(total_tokens) AS total_tokens,
+                           count(*) - count(total_tokens) AS unknown_calls,
+                           sum(cost_rub) AS cost_rub
+                    FROM llm_calls GROUP BY task, provider, model;
+                PRAGMA user_version=3;
+                COMMIT;
+            """)
+        elif version not in (3, 4):
             raise RuntimeError("Неизвестная версия схемы SQLite")
+    if version < 4:
+        with connection(path, write=True) as db:
+            if "details" not in {r["name"] for r in db.execute("PRAGMA table_info(events)")}:
+                db.execute("ALTER TABLE events ADD COLUMN details TEXT")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS no_changes (
+                    task INTEGER NOT NULL REFERENCES tasks(id),
+                    revision INTEGER NOT NULL, target TEXT NOT NULL,
+                    insecure INTEGER NOT NULL CHECK(insecure IN (0,1)),
+                    PRIMARY KEY(task, revision)
+                )
+            """)
+            db.execute("PRAGMA user_version=4")

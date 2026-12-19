@@ -12,6 +12,7 @@ from agent.journal import record
 from agent.redact import mask
 from agent.storage import DATABASE, connection
 from agent.tasks import task_row
+from agent.tools.summary import safe_args, summary
 
 
 class SSHError(Exception):
@@ -162,8 +163,17 @@ class Diagnostics:
         self.task, self.config, self.path, self.actor = task, config, path, actor
 
     def run(self, tool: str, **args) -> Result:
-        from agent.tools.catalog import compile_tool
-        command, description = compile_tool(tool, args)
+        from agent.tools.catalog import _FIXED, _TOOLS, compile_tool
+        try:
+            command, description = compile_tool(tool, args)
+        except (ValueError, TypeError) as exc:
+            known = isinstance(tool, str) and (tool in _FIXED or tool in _TOOLS)
+            reason = str(exc) if isinstance(exc, ValueError) else "Неверный тип аргумента"
+            with connection(self.path, write=True) as db:
+                record(db, self.task, self.actor, "result", reason,
+                       details={"tool": tool if known else "unknown", "args": safe_args(tool, args) if known else {},
+                                "reason": "invalid_arguments"})
+            raise ValueError(reason) from None
         with connection(self.path) as db:
             row = task_row(db, self.task)
             if row["state"] in ("failed", "done"):
@@ -192,5 +202,7 @@ class Diagnostics:
                 description += f" [код сервера неизвестен: {error or 'сбой транспорта'}]"
             with connection(self.path, write=True) as db:
                 record(db, self.task, self.actor, "command", description, exit_code=code,
-                       version=row["version"] or None)
+                       version=row["version"] or None,
+                       details={"tool": tool, "args": safe_args(tool, args),
+                                "summary": summary(tool, result) if code != -1 else {"error": "ssh"}})
         raise error

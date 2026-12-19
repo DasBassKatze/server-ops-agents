@@ -30,3 +30,5 @@
 !agent/requirements.txt
 !agent/tools/
 !agent/tools/*.py
+!agent/prompts/
+!agent/prompts/ops.md

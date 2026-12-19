@@ -9,17 +9,22 @@ from agent.storage import DATABASE, connection
 JOURNAL = Path("/var/log/agent/journal.jsonl")
 
 
-def record(db, task, actor, kind, content, *, version=None, exit_code=None):
+def record(db, task, actor, kind, content, *, version=None, exit_code=None, details=None):
     """Вызывается в той же транзакции, что и изменение задачи."""
-    db.execute(
+    event = db.execute(
         "INSERT INTO events(task,actor,type,content,version,exit_code) VALUES (?,?,?,?,?,?)",
         (task, actor, kind, mask(content), version, exit_code),
     )
+    if details is not None:
+        db.execute("UPDATE events SET details=? WHERE id=?",
+                   (json.dumps(details, ensure_ascii=False, allow_nan=False), event.lastrowid))
 
 
 def encode(row):
     event = {k: v for k, v in dict(row).items() if v is not None}
     event["content"] = mask(event["content"])
+    if "details" in event:
+        event["details"] = json.loads(event["details"])
     event["task"] = str(event["task"])
     return (json.dumps(event, ensure_ascii=False) + "\n").encode()
 

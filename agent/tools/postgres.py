@@ -68,7 +68,10 @@ def triggers(database: str, table: str, schema: str = "public"):
 
 
 def preview(database: str, table: str, columns: list[str], schema: str = "public",
-            equals: dict[str, int | bool | str] | None = None, limit: int = 5):
+            equals: dict[str, int | bool | str] | None = None, limit: int = 5,
+            with_total: bool = False):
+    if type(with_total) is not bool:
+        raise ValueError("Неверный тип with_total")
     relation = _relation(schema, table)
     if schema.lower().startswith("pg_") or schema.lower() == "information_schema":
         raise ValueError("Системная схема")
@@ -112,6 +115,11 @@ def preview(database: str, table: str, columns: list[str], schema: str = "public
 \\if :allowed
 """
     projection = ", ".join(f'left("{c}"::text, 128) AS "{c}"' for c in columns)
+
+    if with_total:
+        if "__matched" in fields:
+            raise ValueError("Зарезервированный столбец")
+        projection += ", count(*) OVER () AS __matched"
 
     def select(filters):
         where = " AND ".join(filters) or "true"

@@ -10,6 +10,9 @@ services:
       - agent_journal:/var/log/agent
       - lab_client_key:/run/lab-client:ro
     environment:
+      LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      POLZA_API_KEY: ${POLZA_API_KEY:-}
       TARGET_SSH_HOST: ${TARGET_SSH_HOST:-target}
       TARGET_SSH_USER: ${TARGET_SSH_USER:-ops}
       TARGET_SSH_KEY: ${TARGET_SSH_KEY:-/run/lab-client/id_ed25519}

@@ -4,6 +4,10 @@ import signal
 import sqlite3
 from threading import Event
 
+from agent.llm import Client, OpsError
+from agent.ops import OpsAgent
+from agent.verify import VerifyAgent
+from agent.tools import SSHConfig
 from agent.journal import Journal
 from agent.orchestrator import Orchestrator
 from agent.storage import DATABASE, initialize
@@ -17,7 +21,18 @@ def main():
     with DATABASE.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         initialize()
-        worker = Orchestrator()
+        reviewer = None
+        try:
+            config = SSHConfig.from_env()
+            reviewer = VerifyAgent(config)
+            ops = OpsAgent(Client.from_env(), config)
+        except OpsError as exc:
+            logging.warning("%s", exc)
+            ops = None
+        except (ValueError, KeyError):
+            logging.warning("Некорректная конфигурация SSH. Ops приостановлен.")
+            ops = None
+        worker = Orchestrator(ops=ops, reviewer=reviewer)
         journal = Journal()
         recovering = True
         while True:

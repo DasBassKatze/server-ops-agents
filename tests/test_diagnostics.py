@@ -168,7 +168,7 @@ def test_migration_from_v1(tmp_path):
     initialize(path)
     assert Tasks(path).status(task)[0]["state"] == "investigating"
     with connection(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         assert not db.execute("SELECT * FROM ssh_hosts").fetchall()
 
 
@@ -204,3 +204,42 @@ def test_failed_command_preserves_exit_code(api, monkeypatch):
     with connection(api.path) as db:
         row, = db.execute("SELECT * FROM events WHERE type='command'")
         assert row["exit_code"] == 3 and row["actor"] == "ops"
+
+
+@pytest.mark.parametrize("stdout,rc,status", [
+    ("HTTP 200 time=0.003", 0, 200), ("HTTP 502 time=0.005", 0, 502),
+    ("HTTP 000 time=0.02", 60, None), ("HTTP 200\nhidden123", 0, None),
+])
+def test_http_summary(api, tmp_path, monkeypatch, stdout, rc, status):
+    from agent.tools import Result
+    monkeypatch.setattr("agent.tools.ssh._exchange", lambda *_: Result(rc, stdout, "hidden123", False))
+    api.run("web", path="/health")
+    file = tmp_path / "test.jsonl"
+    Journal(api.path, file).flush()
+    assert "hidden123" not in file.read_text()
+    event = json.loads(file.read_text().splitlines()[-1])
+    assert event["exit_code"] == rc
+    assert event["details"]["summary"]["http_status"] == status
+    if rc == 60:
+        assert event["details"]["summary"]["error"] == "tls_certificate"
+
+
+def test_minimal_summaries_and_invalid_args(api, tmp_path, monkeypatch):
+    from agent.tools import Result
+    out = "hidden123 RUNNING\nname@example.com\n"
+    monkeypatch.setattr("agent.tools.ssh._exchange", lambda *_: Result(0, out, "hidden123", True))
+    api.run("supervisor_services")
+    api.run("logs", source="journal")
+    api.run("preview", **BASE, equals={"id": "hidden123"})
+    with pytest.raises(ValueError):
+        api.run("web", port=0, path="/")
+    file = tmp_path / "diagnostics.jsonl"
+    Journal(api.path, file).flush()
+    assert "hidden123" not in file.read_text() and "example.com" not in file.read_text()
+    _, services, logs, preview, rejected = map(json.loads, file.read_text().splitlines())
+    assert services["details"]["summary"]["states"] == {"RUNNING": 1}
+    for event in (logs, preview):
+        assert event["details"]["summary"] == {"lines": 2, "truncated": True}
+    assert rejected["type"] == "result" and "65535" in rejected["content"]
+    assert rejected["details"] == {"reason": "invalid_arguments", "tool": "web",
+                                   "args": {"port": 0, "path": "/"}}

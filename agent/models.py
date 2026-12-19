@@ -19,7 +19,7 @@ class State(StrEnum):
 
 
 TRANSITIONS = {
-    State.INVESTIGATING: {State.APPROVAL, State.REPLY, State.FAILED},
+    State.INVESTIGATING: {State.APPROVAL, State.REPLY, State.VERIFYING, State.FAILED},
     State.APPROVAL: {State.EXECUTING, State.INVESTIGATING, State.FAILED},
     State.REPLY: {State.INVESTIGATING, State.FAILED},
     State.EXECUTING: {State.INVESTIGATING, State.VERIFYING, State.FAILED},
@@ -46,6 +46,13 @@ class Question:
 
 
 @dataclass(frozen=True)
+class NoChanges:
+    target: str
+    insecure: bool
+    summary: str
+
+
+@dataclass(frozen=True)
 class Plan:
     diagnosis: str
     action: str
@@ -57,6 +64,9 @@ class Plan:
     count: int | None = None
     examples: tuple[str, ...] = ()
     rollback: str = ""
+    rationale: str = ""
+    evidence: tuple[str, ...] = ()
+    selection: str = ""
 
     def __post_init__(self):
         for text in (self.diagnosis, self.action, self.risk, self.target, self.fingerprint, self.check):
@@ -70,6 +80,21 @@ class Plan:
                 required(example)
             required(self.rollback)
 
+    def describe(self):
+        lines = [
+            f"Сервер — {self.target}", f"Диагноз — {self.diagnosis}",
+            *(f"Наблюдение — {e}" for e in self.evidence),
+            f"Обоснование — {self.rationale}", f"Предложение — {self.action}",
+        ]
+        if self.data_change:
+            lines.extend([
+                f"Выборка — {self.selection}", f"Затронуто записей — {self.count}",
+                "Примеры — " + ", ".join(self.examples),
+                "Перед изменением обязательны повторная проверка выборки и проверенная резервная копия.",
+            ])
+        lines.extend([f"Риск — {self.risk}", f"Откат — {self.rollback}", f"Проверка — {self.check}"])
+        return "\n".join(lines)
+
     def serialize(self):
         return json.dumps(asdict(self), ensure_ascii=False, sort_keys=True)
 
@@ -77,6 +102,7 @@ class Plan:
     def load(cls, body):
         fields = json.loads(body)
         fields["examples"] = tuple(fields["examples"])
+        fields["evidence"] = tuple(fields.get("evidence", ()))
         return cls(**fields)
 
 

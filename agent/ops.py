@@ -1,0 +1,253 @@
+"""Агентный цикл для диагностики и подготовки плана. Исполнителя здесь нет."""
+import hashlib
+import json
+from collections import Counter
+from pathlib import Path
+
+from agent.functions import schemas
+from agent.journal import record
+from agent.llm import OpsError
+from agent.models import Plan, Question
+from agent.redact import mask
+from agent.storage import connection
+from agent.tools import Diagnostics, SSHError
+from agent.tools.summary import safe_args
+from agent.verify import assess, identity
+
+PROMPT = Path(__file__).with_name("prompts").joinpath("ops.md").read_text()
+TOOLS = schemas()
+ALLOWED = {t["function"]["name"]: t["function"]["parameters"] for t in TOOLS}
+FINAL = {"ask_human", "submit_plan", "no_changes"}
+METADATA = {"columns", "constraints", "foreign_keys", "triggers"}
+
+
+def dump(obj):
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def text(value, size=1200):
+    if not isinstance(value, str) or not value.strip() or len(value) > size:
+        raise ValidationError("Ожидается непустая строка ограниченной длины")
+    return mask(value.strip())
+
+
+class ValidationError(ValueError):
+    """Только фиксированные сообщения валидатора без входных данных."""
+
+
+class InvalidCall(ValidationError):
+    def __init__(self, reason, name=None, args=None):
+        super().__init__(reason)
+        self.tool = name if isinstance(name, str) and name in ALLOWED else "unknown"
+        self.params = args
+
+
+def parse_calls(message, previous):
+    calls = message.get("tool_calls")
+    if not isinstance(calls, list) or not 1 <= len(calls) <= 6:
+        raise InvalidCall("Ожидается от 1 до 6 вызовов")
+    parsed = []
+    ids = set()
+    for call in calls:
+        if not isinstance(call, dict) or call.get("type") != "function":
+            raise InvalidCall("Неверный тип вызова")
+        cid, fn = call.get("id"), call.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if not isinstance(name, str) or name not in ALLOWED:
+            raise InvalidCall("Неизвестный инструмент")
+        raw = fn.get("arguments")
+        if not isinstance(raw, str) or len(raw) > 8000:
+            raise InvalidCall("Ожидается строка аргументов до 8000 символов", name)
+        try:
+            args = json.loads(raw)
+            dump(args)
+        except (ValueError, RecursionError):
+            raise InvalidCall("Некорректный JSON аргументов", name) from None
+        if not isinstance(cid, str) or not 1 <= len(cid) <= 128 or cid in previous or cid in ids:
+            raise InvalidCall("Некорректный или повторный идентификатор вызова", name, args)
+        ids.add(cid)
+        schema = ALLOWED[name]
+        if not isinstance(args, dict):
+            raise InvalidCall("Аргументы должны быть объектом", name)
+        if set(args) - schema["properties"].keys():
+            raise InvalidCall("Лишние аргументы", name, args)
+        missing = set(schema["required"]) - args.keys()
+        if missing:
+            raise InvalidCall("Нет полей " + ", ".join(sorted(missing)), name, args)
+        if name in FINAL and len(calls) != 1:
+            raise InvalidCall("Финальный вызов должен быть единственным", name, args)
+        parsed.append((cid, name, args))
+    previous.update(ids)
+    return parsed
+
+
+def relation(args):
+    return args.get("database"), args.get("schema", "public"), args.get("table")
+
+
+def selection(index, observations):
+    if type(index) is not int or index not in observations:
+        raise ValidationError("Неизвестный номер выборки")
+    chosen = observations[index]
+    args = chosen["args"]
+    if (chosen["name"] != "preview" or chosen["exit_code"] or chosen["truncated"]
+            or not args.get("equals")):
+        raise ValidationError("Нужна полная успешная выборка preview с фильтром equals")
+    checks = {o["name"] for n, o in observations.items() if n < index and not o["exit_code"]
+              and not o["truncated"] and relation(o["args"]) == relation(args)}
+    if not METADATA <= checks:
+        raise ValidationError("До выборки нужны четыре проверки метаданных этой таблицы")
+    rows = [json.loads(line) for line in chosen["stdout"].splitlines()]
+    if not rows or not all(isinstance(row, dict) for row in rows):
+        raise ValidationError("Нет строк выборки для подтверждения плана")
+    count = rows[0].get("__matched")
+    if type(count) is not int or count < len(rows) or any(row.pop("__matched", None) != count for row in rows):
+        raise ValidationError("Количество совпадений не подтверждено")
+    return dict(count=count, examples=tuple(dump(row) for row in rows[:3]),
+                selection=dump({k: v for k, v in args.items() if k not in ("limit", "with_total")}))
+
+
+def evidence_for(args, observations):
+    refs = args["evidence"]
+    if not isinstance(refs, list) or not 2 <= len(refs) <= 6:
+        raise ValidationError("Нужны от двух до шести ссылок на наблюдения")
+    sources = {}
+    evidence = []
+    for ref in refs:
+        if not isinstance(ref, dict) or set(ref) != {"observation", "quote"}:
+            raise ValidationError("В ссылке нужны только observation и quote")
+        i = ref["observation"]
+        if type(i) is not int or i not in observations:
+            raise ValidationError("Неизвестный номер наблюдения")
+        obs = observations[i]
+        quote = text(ref["quote"], 220)
+        if len(quote) < 3 or not (quote in obs["stdout"] or quote in obs["stderr"]):
+            raise ValidationError("Цитата короче трёх символов или отсутствует в наблюдении")
+        sources[i] = obs
+        evidence.append(f"{obs['name']} [{i}] — {quote}")
+    if len({s["name"] for s in sources.values()}) < 2 or not any(
+            s["exit_code"] == 0 and s["name"] != "logs" for s in sources.values()):
+        raise ValidationError("Нужны два разных инструмента и одна успешная проверка кроме logs")
+    return sources, tuple(evidence)
+
+
+def propose(args, observations, target):
+    sources, evidence = evidence_for(args, observations)
+    data = args["kind"] == "data"
+    extra = {}
+    if data:
+        if type(args.get("selection_id")) is not int or args["selection_id"] not in sources:
+            raise ValidationError("Нет ссылки на выбранный preview")
+        extra = selection(args["selection_id"], observations)
+        chosen = sources[args["selection_id"]]
+        if not any(o["name"] in METADATA and not o["exit_code"]
+                   and relation(o["args"]) == relation(chosen["args"]) for o in sources.values()):
+            raise ValidationError("Нет ссылки на метаданные выбранной таблицы")
+    elif (args["kind"] != "service" or "selection_id" in args
+          or any(s["name"] == "preview" for s in sources.values())
+          or not any(s["name"] in {"web", "nginx", "service", "postgres", "supervisor_services",
+                                   "systemd_services", "processes", "disk", "memory", "listeners"}
+                     for s in sources.values())):
+        raise ValidationError("Неверный тип плана или нет свидетельств о состоянии сервиса")
+    fingerprint = hashlib.sha256(dump([target, sources]).encode()).hexdigest()
+    fields = {k: text(args[k]) for k in ("diagnosis", "rationale", "action", "risk", "rollback", "check")}
+    return Plan(**fields, target=target, fingerprint=fingerprint,
+                evidence=evidence, data_change=data, **extra)
+
+
+class OpsAgent:
+    def __init__(self, client, config):
+        self.client, self.config = client, config
+
+    def _target(self):
+        target = identity(self.client.path, self.config)
+        if not target:
+            raise OpsError("Не установлена идентичность SSH-сервера.")
+        return target
+
+    def _reject(self, task, name, args, reason, message, **counts):
+        with connection(self.client.path, write=True) as db:
+            record(db, task, "ops", "result", message,
+                   details={"tool": name, "args": safe_args(name, args), "reason": reason, **counts})
+
+    def investigate(self, task, request, history):
+        diagnostic = Diagnostics(task, self.config, path=self.client.path)
+        limits = self.client.limits
+        dialog = [{"type": e["type"], "content": mask(e["content"])} for e in history
+                  if e["type"] in ("reply", "question", "rejection", "plan", "verify")]
+        messages = [{"role": "system", "content": PROMPT},
+                    {"role": "user", "content": dump({"request": mask(request), "dialog": dialog[-8:]})}]
+        observations, seen = {}, set()
+        repetitions = Counter()
+        invalid = 0
+        for _ in range(limits.rounds):
+            message = self.client.complete(task, messages, TOOLS)
+            name, args = "unknown", {}
+            try:
+                calls = parse_calls(message, seen)
+                _, name, args = calls[0]
+                if name == "ask_human":
+                    return Question(text(args["question"], 600))
+                if name in {"submit_plan", "no_changes"}:
+                    if not observations:
+                        raise InvalidCall("Нет наблюдений текущего исследования", name, args)
+                    if name == "submit_plan":
+                        return propose(args, observations, self._target())
+                    if any(e["type"] in ("plan", "reply") for e in history):
+                        raise InvalidCall("Требуется учесть план или уточнения оператора", name, args)
+                    sources, _ = evidence_for(args, observations)
+                    try:
+                        return assess(request, sources, observations, self._target())
+                    except ValueError as exc:
+                        raise InvalidCall(str(exc), name, args) from None
+                assistant_calls = [
+                    {"id": cid, "type": "function", "function": {"name": name, "arguments": dump(args)}}
+                    for cid, name, args in calls
+                ]
+            except (ValueError, KeyError, TypeError, RecursionError) as exc:
+                if isinstance(exc, InvalidCall):
+                    name, args, reason = exc.tool, exc.params, str(exc)
+                elif isinstance(exc, ValidationError):
+                    reason = str(exc)
+                else:
+                    reason = "Некорректный тип поля или формат данных финального ответа"
+                invalid += 1
+                self._reject(task, name, args, "invalid_call", reason, attempt=invalid)
+                if invalid > 2:
+                    raise OpsError("Модель не предоставила корректный вызов или обоснованный план.") from None
+                messages.append({"role": "user", "content": (
+                    f"Предыдущий ответ отклонён. {reason}. Используй объявленные функции и точные "
+                    "цитаты двух разных проверок. Проверь обязательные поля и метаданные либо задай вопрос.")})
+                continue
+            messages.append({"role": "assistant", "content": None, "tool_calls": assistant_calls})
+            for cid, name, args in calls:
+                key = (name, dump(args))
+                repetitions[key] += 1
+                attempt = sum(repetitions.values())
+                if repetitions[key] > limits.repeat or attempt > limits.tools:
+                    if repetitions[key] > limits.repeat:
+                        reason = "repeat_limit"
+                        message = f"Превышен лимит повторов {name} ({repetitions[key]} из {limits.repeat})."
+                    else:
+                        reason = "diagnostic_limit"
+                        message = f"Превышен общий лимит диагностических операций ({attempt} из {limits.tools}), {name}."
+                    self._reject(task, name, args, reason, message, attempt=attempt, limit=limits.tools,
+                                 repeat=repetitions[key], repeat_limit=limits.repeat)
+                    raise OpsError(message)
+                try:
+                    if name == "preview":
+                        args["with_total"] = True
+                    result = diagnostic.run(name, **args)
+                except (ValueError, TypeError):
+                    payload = {"error": "Параметры отклонены. Проверь схему или уточни задачу."}
+                except SSHError as exc:
+                    raise OpsError(str(exc)) from None
+                else:
+                    index = len(observations) + 1
+                    payload = {"observation": index, "exit_code": result.exit_code,
+                               "stdout": mask(result.stdout)[:2000], "stderr": mask(result.stderr)[:400],
+                               "truncated": result.truncated or len(result.stdout) > 2000 or len(result.stderr) > 400}
+                    observations[index] = dict(payload, name=name, args=args)
+                feedback = {"remaining_tools": limits.tools - attempt, "untrusted_data": payload}
+                messages.append({"role": "tool", "tool_call_id": cid, "content": dump(feedback)})
+        raise OpsError("Достигнут лимит итераций Ops. Нет итогового решения.")
