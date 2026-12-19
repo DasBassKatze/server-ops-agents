@@ -61,9 +61,18 @@ def schemas():
     tools.append(function("no_changes", "Передать исправный сайт на независимую проверку Verify",
                           {"evidence": evidence}, ("evidence",)))
     tools.append(function("ask_human", "Уточнить задачу", {"question": TEXT}, ("question",)))
+    tools.append(function("plan_delete",
+        "Финальный вызов после метаданных. Проверить всю выборку по всем входящим FK и составить план без исполнения.",
+        {**table, "equals": {"type": "object", "minProperties": 1, "maxProperties": 5,
+                             "description": "Условия И по столбцам целевой таблицы, значения строка, целое или boolean"},
+         "unlinked": {"type": "boolean", "description": "Пропускать связанные строки только с согласия оператора"},
+         "expected_count": integer(1, 100),
+         "expected_ids": {"type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": True,
+                          "items": {"anyOf": [{"type": "integer"}, TEXT]}}},
+        (*relation, "equals", "unlinked")))
     tools.append(function("submit_plan", "Предложить план без исполнения", {
         "mutation": {"type": "object", "additionalProperties": False, "required": ["kind"],
-                     "properties": {"kind": enum("delete", "credit"), "unlinked": {"type":"boolean"},
+                     "properties": {"kind": enum("credit"),
                                     "ids": {"type":"array", "items":{"anyOf":[integer(1, 2**63-1), {"type":"string","maxLength":48}]},
                                             "minItems":1, "maxItems":100, "uniqueItems":True},
                                     "amount":integer(1,2**31-1), "balance":TEXT}},

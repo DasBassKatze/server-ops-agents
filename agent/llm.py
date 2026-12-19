@@ -1,8 +1,11 @@
-"""Один запрос Chat Completions за обращение. Нет переадресации и резервного провайдера."""
+"""Ограниченные повторы Chat Completions. Нет переадресации и резервного провайдера."""
 import http.client
 import json
 import math
 import os
+import time
+from email.utils import parsedate_to_datetime
+from agent.journal import record
 from dataclasses import dataclass, field
 
 from agent.storage import DATABASE, connection
@@ -37,6 +40,24 @@ class Limits:
     task_tokens: int = 120000
 
 
+class APIError(OpsError):
+    def __init__(self, reason, message, transient=False, retry_after=None):
+        super().__init__(message)
+        self.reason, self.transient, self.retry_after = reason, transient, retry_after
+
+
+def retry_delay(value, attempt):
+    fallback = 2 ** (attempt - 1)
+    if isinstance(value, str):
+        try:
+            if value.strip().isdigit():
+                return int(value) if len(value) < 10 else 11
+            return max(0, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
+        except (ValueError, OverflowError, TypeError, OSError):
+            pass
+    return fallback
+
+
 def _post(provider, key, body):
     conn = http.client.HTTPSConnection(provider.host, timeout=35)
     try:
@@ -45,13 +66,27 @@ def _post(provider, key, body):
         })
         response = conn.getresponse()
         if response.status != 200:
-            raise OpsError(f"Ошибка API модели, HTTP {response.status}.")
+            code = response.status
+            reason, message = {
+                401: ("auth", "Ошибка авторизации API"),
+                403: ("auth", "Доступ к API запрещён"),
+                402: ("payment", "Недостаточно средств API"),
+                408: ("timeout", "Таймаут API"),
+                429: ("rate_limit", "Превышена частота запросов API"),
+            }.get(code, ("server", "Ошибка сервера API") if 500 <= code < 600
+                  else ("http", "Ошибка запроса API"))
+            raise APIError(reason, f"{message}, HTTP {code}.", code in (408, 429, 500, 502, 503, 504),
+                           response.getheader("Retry-After"))
         data = response.read(524289)
         if len(data) > 524288:
             raise OpsError("Слишком большой ответ API.")
         return json.loads(data)
-    except (OSError, http.client.HTTPException, ValueError, RecursionError):
-        raise OpsError("Сбой соединения с API или некорректный JSON ответа.") from None
+    except TimeoutError:
+        raise APIError("timeout", "Таймаут обращения к API.", True) from None
+    except (OSError, http.client.HTTPException):
+        raise APIError("network", "Сетевая ошибка обращения к API.", True) from None
+    except (ValueError, RecursionError):
+        raise APIError("invalid_response", "Некорректный JSON ответа API.") from None
     finally:
         conn.close()
 
@@ -106,6 +141,16 @@ class Client:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         if len(body) > self.limits.context_bytes:
             raise OpsError("Превышен размер контекста Ops.")
+        for attempt in range(1, 4):
+            try:
+                return self._attempt(task, provider, body, attempt)
+            except APIError as exc:
+                delay = retry_delay(exc.retry_after, attempt)
+                if not exc.transient or attempt == 3 or delay > 10:
+                    raise
+                time.sleep(delay)
+
+    def _attempt(self, task, provider, body, attempt):
         # Консервативный резерв до получения usage, включая неопределённые вызовы после сбоя.
         reserve = len(body) + 1024 + self.limits.output_tokens
         with connection(self.path, write=True) as db:
@@ -119,6 +164,8 @@ class Client:
                 "INSERT INTO llm_calls(task,provider,model,reserved) VALUES (?,?,?,?)",
                 (task, self.name, provider.model, reserve),
             ).lastrowid
+        started = time.monotonic()
+        reason = None
         status = "error"
         stats = (None,) * 5
         try:
@@ -136,8 +183,16 @@ class Client:
                 raise OpsError("Неполный ответ модели.")
             status = "received"
             return message
+        except OpsError as exc:
+            reason = exc.reason if isinstance(exc, APIError) else (
+                "budget" if spent + (stats[2] or 0) > self.limits.task_tokens else "invalid_response")
+            raise
         finally:
+            elapsed = round((time.monotonic() - started) * 1000)
             with connection(self.path, write=True) as db:
                 db.execute("""UPDATE llm_calls SET status=?, finished_at=CURRENT_TIMESTAMP,
                     prompt_tokens=?, completion_tokens=?, total_tokens=?, cached_tokens=?, cost_rub=?
                     WHERE id=?""", (status, *stats, call))
+                record(db, task, "ops", "result", "Обращение к API модели",
+                       details=dict(call_id=call, provider=self.name, attempt=attempt, status=status,
+                                    duration_ms=elapsed, reason=reason, total_tokens=stats[2]))

@@ -11,12 +11,13 @@ FROM base AS tests
 RUN pip install --no-cache-dir --disable-pip-version-check pytest==8.4.2
 COPY agent/ agent/
 COPY tests/ tests/
+RUN chmod -R a+rX agent tests
 USER 1000:1000
 CMD ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
 
 FROM base AS runtime
 COPY agent/ agent/
-RUN chmod 0755 agent/cli.py && for name in ask status approve reject reply; do \
+RUN chmod -R a+rX agent && chmod 0755 agent/cli.py && for name in ask status approve reject reply; do \
         ln -s /opt/agent/agent/cli.py "/usr/local/bin/$name"; \
     done
 USER 1000:1000

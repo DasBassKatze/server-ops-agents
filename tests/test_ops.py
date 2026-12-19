@@ -294,7 +294,8 @@ def audit(path):
     file = path.with_suffix(".jsonl")
     while Journal(path, file).flush():
         pass
-    return [json.loads(line) for line in file.read_text().splitlines()]
+    return [event for line in file.read_text().splitlines()
+            if "call_id" not in (event := json.loads(line)).get("details", {})]
 
 
 @pytest.mark.parametrize("repeat", [False, True])
@@ -542,3 +543,94 @@ def test_preview_after_metadata_required():
     obs[6] = obs[4]
     assert missing_metadata(6, obs) == []
     assert selection(6, obs)["count"] == 1
+
+
+def test_delete_plan_uses_only_snapshot(lab, monkeypatch):
+    task, ops, queue, _, tools = lab
+    rel = dict(database="shop", schema="club", table="members")
+    meta = {"members": dict(pk="uid", ok=True, cols={"uid":23,"sandbox":16},
+                            triggers=None, refs=[["sales","owner",1,"uid"]]),
+            "sales": dict(ok=True, cols={"owner":23})}
+    snap = dict(schema="s", before="b", free=True, matched=20, linked=10, by_fk=[10],
+                rows=[dict(uid=i, sandbox=True, _linked=False) for i in range(11,21)])
+    read = Mock(side_effect=[json.dumps(x) for x in ([meta,"s"], snap, ["b","a","v"])])
+    monkeypatch.setattr("agent.ops.Postgres.query", read)
+    final = call("plan_delete", **rel, equals={"sandbox":True}, unlinked=True, expected_count=10)
+    queue.extend([[call(n, **rel) for n in ("columns","constraints","foreign_keys","triggers")],
+                  [plan(kind="data", diagnosis="Все 20 связаны", mutation={"kind":"delete"})],
+                  [final]])
+    result = ops.investigate(task, "Удалить только без связей", [])
+    assert result.count == 10 and "Все 20" not in result.describe()
+    assert "найдено 20" in result.diagnosis and "без ссылок 10." in result.diagnosis
+    assert "club.sales.owner" in result.describe()
+    assert [r["uid"] for r in json.loads(result.change)["rows"]] == list(range(11,21))
+    assert "preview" not in tools
+    assert "true'" not in read.call_args_list[1].kwargs["audit"]
+
+
+def test_delete_metadata_must_match_schema(lab, monkeypatch):
+    task, ops, queue, _, _ = lab
+    rel = dict(database="shop", table="members")
+    read = Mock(side_effect=AssertionError)
+    monkeypatch.setattr("agent.ops.Postgres.query", read)
+    queue.extend([[call(n, **rel) for n in ("columns","constraints","foreign_keys","triggers")],
+                  [call("plan_delete", **rel, schema="other", equals={"sandbox":True}, unlinked=True)],
+                  [call("ask_human", question="Какая схема?")]])
+    assert ops.investigate(task, "Удалить", []).text == "Какая схема?"
+    read.assert_not_called()
+
+
+@pytest.mark.parametrize("failure,reason,attempts", [
+    (401, "auth", 1), (403, "auth", 1), (402, "payment", 1), (429, "rate_limit", 3),
+    (503, "server", 3), (TimeoutError(), "timeout", 3), (OSError("secret"), "network", 3),
+    (200, "invalid_response", 1),
+])
+def test_api_attempts(lab, monkeypatch, failure, reason, attempts):
+    task, ops, _, _, _ = lab
+    monkeypatch.setattr("agent.llm._post", _post)
+    wait = Mock()
+    monkeypatch.setattr("agent.llm.time.sleep", wait)
+    conn = Mock()
+    monkeypatch.setattr("http.client.HTTPSConnection", conn)
+    response = conn.return_value.getresponse.return_value
+    response.getheader.return_value = "3"
+    response.read.return_value = b"secret"
+    if isinstance(failure, Exception):
+        conn.return_value.request.side_effect = failure
+    else:
+        response.status = failure
+    with pytest.raises(OpsError):
+        ops.client.complete(task, [], [{"function": {"name": "nginx"}}])
+    assert conn.call_count == attempts and wait.call_count == attempts - 1
+    if failure == 429:
+        wait.assert_called_with(3)
+    with connection(ops.client.path) as db:
+        events = [json.loads(r[0]) for r in db.execute("SELECT details FROM events WHERE details IS NOT NULL")]
+        assert [e["attempt"] for e in events] == list(range(1, attempts + 1))
+        assert all(e["reason"] == reason and e["duration_ms"] >= 0 for e in events)
+        assert db.execute("SELECT count(*) FROM operations").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM llm_calls WHERE status='error'").fetchone()[0] == attempts
+
+
+def test_retry_budget_and_deadline(lab, monkeypatch):
+    from agent.llm import APIError, retry_delay
+    task, ops, queue, requests, _ = lab
+    monkeypatch.setattr("agent.llm.time.sleep", Mock())
+    assert retry_delay("Thu, 01 Jan 1970 00:00:00 GMT", 1) == 0
+    queue.extend([APIError("server", "503", True, "60"), APIError("timeout", "timeout", True)])
+    with pytest.raises(OpsError, match="503"):
+        ops.client.complete(task, [], [{"function": {"name": "nginx"}}])
+    ops.client.limits = replace(ops.client.limits, calls=2)
+    with pytest.raises(OpsError, match="бюджет"):
+        ops.client.complete(task, [], [{"function": {"name": "nginx"}}])
+    assert len(requests) == 2
+
+
+def test_retry_does_not_repeat_diagnostics(lab, monkeypatch):
+    from agent.llm import APIError
+    task, ops, queue, requests, tools = lab
+    monkeypatch.setattr("agent.llm.time.sleep", Mock())
+    queue.extend([[call("nginx")], APIError("server", "503", True, "0"),
+                  [call("ask_human", question="Какой адрес?")]])
+    assert ops.investigate(task, "Проверка", []).text == "Какой адрес?"
+    assert tools == ["nginx"] and requests[1] == requests[2]

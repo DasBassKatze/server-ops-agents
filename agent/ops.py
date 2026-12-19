@@ -24,7 +24,7 @@ PROMPT = Path(__file__).with_name("prompts").joinpath("ops.md").read_text()
 SCOPE = Path(__file__).with_name("prompts").joinpath("scope.md").read_text()
 TOOLS = schemas()
 ALLOWED = {t["function"]["name"]: t["function"]["parameters"] for t in TOOLS}
-FINAL = {"ask_human", "submit_plan", "no_changes"}
+FINAL = {"plan_delete", "ask_human", "submit_plan", "no_changes"}
 METADATA = {"columns", "constraints", "foreign_keys", "triggers"}
 
 
@@ -92,8 +92,8 @@ def relation(args):
     return args.get("database"), args.get("schema", "public"), args.get("table")
 
 
-def missing_metadata(index, observations):
-    table = relation(observations[index]["args"])
+def missing_metadata(index, observations, args=None):
+    table = relation(args if args is not None else observations[index]["args"])
     return sorted(METADATA - {
         obs["name"] for n, obs in observations.items() if n < index and not obs["exit_code"]
         and not obs["truncated"] and relation(obs["args"]) == table
@@ -277,10 +277,24 @@ class OpsAgent:
                 _, name, args = calls[0]
                 if name == "ask_human":
                     return Question(text(args["question"], 600))
+                if name == "plan_delete":
+                    missing = missing_metadata(len(observations) + 1, observations, args)
+                    if missing:
+                        raise InvalidCall("До plan_delete проверь эту таблицу через " + ", ".join(missing), name, args)
+                    if any(args.get(k) is None for k in ("expected_ids", "expected_count") if k in args):
+                        raise InvalidCall("Ожидания нельзя задавать как null", name, args)
+                    try:
+                        return Postgres(self.config, self.client.path).prepare(
+                            task, None, {"kind": "delete", "unlinked": args["unlinked"]},
+                            args, target=self._target())
+                    except Unclear as exc:
+                        return Question(str(exc))
                 if name in {"submit_plan", "no_changes"}:
                     if not observations:
                         raise InvalidCall("Нет наблюдений текущего исследования", name, args)
                     if name == "submit_plan":
+                        if isinstance(args.get("mutation"), dict) and args["mutation"].get("kind") == "delete":
+                            raise InvalidCall("Для удаления используй только plan_delete", name, args)
                         try:
                             plan = propose(args, observations, self._target())
                         except Unconfirmed as exc:

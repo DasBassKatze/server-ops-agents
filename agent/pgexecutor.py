@@ -14,7 +14,7 @@ from agent import pgchange as sql, pgverify
 from agent.executor import Stale
 from agent.journal import record, CommandAudit
 from agent.llm import OpsError
-from agent.models import Conflict, State
+from agent.models import Conflict, Plan, State
 from agent.storage import DATABASE, connection
 from agent.tasks import check_replay, current_plan, task_row
 from agent.tools.ssh import Result, SSHError, _Trust, _exchange, identity
@@ -93,23 +93,32 @@ class Postgres:
             raise OpsError("Ошибка PostgreSQL или неполный результат.")
         return result.stdout.strip()
 
-    def prepare(self, task, plan, spec, preview):
+    def prepare(self, task, plan, spec, preview, *, target=None):
+        target = plan.target if plan else target
         db, name = preview["database"], preview["table"]
         schema = sql.namespace(preview.get("schema", "public"))
         sql.need(sql.ident(db) not in ("postgres","template0","template1"))
 
         def read(query, audit=None):
-            return json.loads(self.query(task, plan.target, db, query, audit=audit))
+            return json.loads(self.query(task, target, db, query, audit=audit))
 
         meta, signature = read(f"SELECT jsonb_build_array(m,{sql.sha('m')}) FROM (SELECT ({sql.metadata(schema)}) AS m) q")
         c = sql.specification(db, name, spec, meta, schema)
         primary = c["pk"]
-        sql.need(primary in preview["columns"], "Уточните выборку с первичным ключом таблицы.")
+        sql.need(plan is None or primary in preview["columns"], "Уточните выборку с первичным ключом таблицы.")
         if c["kind"] == "delete":
-            c["equals"] = preview["equals"]
+            filters = preview["equals"]
+            sql.need(isinstance(filters, dict) and 1 <= len(filters) <= 5)
+            for key, value in filters.items():
+                sql.need(sql.ident(key) in meta[name]["cols"] and key not in sql.PRIVATE)
+                sql.need(type(value) is not int or -(2**63) <= value < 2**63)
+            c["equals"] = filters
         snap = read(sql.selection_sql(c, meta[name]["cols"]),
                     audit=sql.selection_sql(dict(c, equals={k:"masked" for k in c.get("equals",{})}), meta[name]["cols"]))
         sql.need(signature == snap["schema"], "Структура изменилась. Повторить диагностику?")
+        if c["kind"] == "delete":
+            diagnosis, c["dependencies"] = sql.deletion_report(
+                c, snap, preview.get("expected_count"), preview.get("expected_ids"))
         rows = snap["rows"]
         sql.need(rows and len(rows) <= 100 and snap["free"], "Уточните выборку от 1 до 100 строк.")
         for row in rows:
@@ -117,9 +126,13 @@ class Postgres:
         c.update(rows=rows, before=snap["before"])
         changes = []
         if c["kind"] == "delete":
-            sql.need(not any(r["_linked"] for r in rows),
-                     "Есть связанные записи. Удалять только строки без зависимостей?")
-            action = "Удалить записи без зависимостей"
+            action = f"Создать дамп {db} и удалить {len(rows)} записей из {schema}.{name} по указанным ID"
+            evidence = tuple(f"{schema}.{child}.{field} — записей выборки со ссылками {count}"
+                             for (child, field), count in zip(c["refs"], snap["by_fk"], strict=True))
+            plan = Plan(diagnosis, action, "Удаление данных. Связи без внешних ключей не обнаруживаются.",
+                        target, c["before"], "Verify сверит отсутствие выбранных ID и неизменность остальных данных.",
+                        rationale="Проверены все входящие внешние ключи. Строки со ссылками исключены.",
+                        evidence=evidence or ("Входящих внешних ключей нет.",))
             criteria = dict(equals=c["equals"], unlinked=c["unlinked"])
         else:
             sql.need(set(c["ids"]) == {r[primary] for r in rows} and len(rows) == len(c["ids"]), "Некоторые ID отсутствуют. Уточните список.")
@@ -140,7 +153,7 @@ class Postgres:
         expected = read(f"SELECT jsonb_build_array({sql.digest_tables(c)}, {sql.digest_tables(c,True)}, {pgverify.snapshot(c)})")
         sql.need(expected[0] == c["before"], "Данные изменились во время диагностики. Повторить выборку?")
         c["after"], c["verification"] = expected[1:]
-        return replace(plan, change=dump(c), fingerprint=c["before"], count=len(rows),
+        return replace(plan, data_change=True, change=dump(c), fingerprint=c["before"], count=len(rows),
                        selection=f"{db}.{schema}.{name} {dump(criteria)}\n" + "\n".join(changes),
                        action=action, examples=tuple(changes[:3]),
                        risk=plan.risk + " На время проверки блокируется запись в таблицы выбранной схемы.",

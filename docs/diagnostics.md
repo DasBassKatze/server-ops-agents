@@ -9,7 +9,7 @@
 `lab-keys` готовит ключ. Агент получает том `lab_client_key` только для чтения.
 
 ```bash
-docker compose --profile lab up -d
+docker compose --profile lab up -d --build --wait
 id=$(docker compose exec -T agent ask "Проверить доступность приложения")
 docker compose exec -T agent python -m agent.diagnose "$id" managers
 docker compose exec -T agent python -m agent.diagnose "$id" service '{"manager":"supervisor","name":"nginx"}'

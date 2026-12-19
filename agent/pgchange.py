@@ -212,18 +212,50 @@ def ledger_test(c, after):
 
 
 def selection_sql(c, cols):
-    links = " OR ".join(f'EXISTS(SELECT FROM {table(c, n)} d WHERE d."{ident(f)}"=t."{pk(c)}")' for n,f in c["refs"]) or "false"
+    checks = [f'EXISTS(SELECT FROM {table(c, n)} d WHERE d."{ident(f)}"=t."{pk(c)}")'
+              for n, f in c["refs"]]
     where = predicate(c)
-    if c.get("unlinked"):
-        where += f" AND NOT ({links})"
     safe = [k for k,v in cols.items() if (v in (16,20,21,23) or k == pk(c))
             and not SENSITIVE.search(k) and k not in PRIVATE]
     projection = ",".join(f"""'{ident(k)}',t."{k}" """ for k in safe)
     meta = metadata(c.get("schema", "public"))
-    return f"""SELECT jsonb_build_object('schema',{sha(f"({meta})")},'before',{digest_tables(c)},'free',{ledger_test(c,False)},
+    # Считаем родителей, а не дочерние строки. LIMIT применяется только к
+    # кандидатам на изменение, никогда к статистике всей исходной выборки.
+    links = "ARRAY[" + ",".join(checks) + "]::boolean[]"
+    counts = ",".join(f"count(*) FILTER (WHERE links[{i+1}])" for i in range(len(checks)))
+    eligible = "WHERE NOT (true=ANY(links))" if c["kind"] == "delete" else ""
+    return f"""WITH candidates AS (
+    SELECT t."{pk(c)}" AS sort_key,jsonb_build_object({projection}) AS fields,{links} AS links
+    FROM {table(c, c['table'])} t WHERE {where})
+    SELECT jsonb_build_object('schema',{sha(f"({meta})")},'before',{digest_tables(c)},'free',{ledger_test(c,False)},
+    'matched',count(*),'linked',count(*) FILTER (WHERE true=ANY(links)),
+    'by_fk',ARRAY[{counts}]::bigint[],
     'rows',(SELECT jsonb_agg(r ORDER BY sort_key) FROM
-    (SELECT t."{pk(c)}" AS sort_key,jsonb_build_object({projection},'_linked',({links})) r
-    FROM {table(c, c['table'])} t WHERE {where} LIMIT 101) q))"""
+    (SELECT sort_key,fields || jsonb_build_object('_linked',true=ANY(links)) r
+    FROM candidates {eligible} LIMIT 101) q)) FROM candidates"""
+
+
+def deletion_report(c, snap, expected_count=None, expected_ids=None):
+    total, linked, counts = snap["matched"], snap["linked"], snap["by_fk"]
+    need(type(total) is int and type(linked) is int and 0 <= linked <= total)
+    need(isinstance(counts, list) and len(counts) == len(c["refs"])
+         and all(type(n) is int and 0 <= n <= linked for n in counts) and sum(counts) >= linked)
+    free = total - linked
+    summary = f"По фильтру найдено {total}, со ссылками по внешним ключам {linked}, без ссылок {free}."
+    need(free, summary + " Уточните условия отбора.")
+    need(c["unlinked"] or not linked, summary + " Есть связанные записи. Удалять только строки без зависимостей?")
+    need(free <= 100, summary + " Сузьте выборку до 100 записей.")
+    rows = snap["rows"]
+    need(isinstance(rows, list) and len(rows) == free and all(r.get("_linked") is False for r in rows))
+    ids = {key_literal(c, row[pk(c)]) for row in rows}
+    need(len(ids) == free)
+    if expected_count is not None:
+        need(type(expected_count) is int and expected_count == free, summary + " Ожидалось другое количество. Уточните выборку.")
+    if expected_ids is not None:
+        need(isinstance(expected_ids, list) and len(expected_ids) == free
+             and {key_literal(c, i) for i in expected_ids} == ids,
+             summary + " Список ID отличается от ожидаемого. Уточните выборку.")
+    return summary, dict(matched=total, linked=linked, eligible=free, by_fk=counts)
 
 
 def mutation(c):

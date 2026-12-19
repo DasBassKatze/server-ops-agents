@@ -25,7 +25,8 @@ COPY lab/config/sshd_config /etc/ssh/sshd_config
 COPY lab/config/supervisord.conf /etc/supervisor/supervisord.conf
 COPY --chmod=0644 lab/cron/lab-backup /etc/cron.d/lab-backup
 COPY --chmod=0755 lab/entrypoint.sh lab/keygen.sh lab/cron/backup.sh /usr/local/bin/
-COPY lab/config/pg_hba.conf /etc/loyalty/pg_hba.conf
-COPY lab/database/*.sql /opt/loyalty-db/
-COPY lab/app/main.py lab/app/index.html /opt/loyalty/
+COPY --chmod=0644 lab/config/pg_hba.conf /etc/loyalty/pg_hba.conf
+COPY --chmod=0644 lab/database/*.sql /opt/loyalty-db/
+COPY --chmod=0644 lab/app/main.py lab/app/index.html /opt/loyalty/
+RUN chmod 0755 /etc/loyalty /opt/loyalty-db /opt/loyalty
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

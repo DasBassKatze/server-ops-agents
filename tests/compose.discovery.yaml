@@ -17,7 +17,7 @@ services:
       context: ..
       dockerfile_inline: |
         FROM server-ops-agents-lab:local
-        COPY lab/app/main.py /opt/loyalty/main.py
+        COPY --chmod=0644 lab/app/main.py /opt/loyalty/main.py
         RUN mkdir -p /srv/catalog && mv /opt/loyalty /srv/catalog/site && \
             sed -i 's/program:loyalty/program:storefront_worker/;s|directory=/opt/loyalty|directory=/srv/catalog/site|;s/8000/9137/g' /etc/supervisor/supervisord.conf && \
             sed -i 's/8000/9137/g;s/listen 443 /listen 9443 /' /etc/nginx/sites-available/default

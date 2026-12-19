@@ -238,3 +238,92 @@ def test_backup_failure_prevents_write(tmp_path,monkeypatch):
     assert tasks.status()[0]["state"]=="failed" and pg.query.call_count==1
     with connection(path) as db:
         assert not db.execute("SELECT * FROM operations").fetchall()
+
+
+def test_full_dependency_counts_and_overlapping_keys():
+    change = dict(refs=[("orders", "owner"), ("points", "account")], unlinked=True)
+    snap = dict(matched=202, linked=200, by_fk=[190, 170],
+                rows=[dict(id=i, _linked=False) for i in (201, 202)])
+    diagnosis, report = sql.deletion_report(change, snap, 2, [202, 201])
+    assert report == dict(matched=202, linked=200, by_fk=[190, 170], eligible=2)
+    assert "без ссылок 2." in diagnosis
+    with pytest.raises(sql.Unclear, match="связанные"):
+        sql.deletion_report(change | {"unlinked": False}, snap)
+    for count, ids in [(1, None), (True, None), (2, [201, 201]), (2, [201, 203]), (2, ["201", "202"])]:
+        with pytest.raises(sql.Unclear):
+            sql.deletion_report(change, snap, count, ids)
+
+
+@pytest.mark.parametrize("bad", [
+    {"matched": 1}, {"linked": 2}, {"by_fk": []}, {"by_fk": [0]},
+    {"by_fk": [True]}, {"rows": []}, {"rows": [{"id": 2, "_linked": True}]},
+    {"matched": 102}, {"matched": 3, "rows": [dict(id=2, _linked=False)] * 2},
+])
+def test_inconsistent_or_empty_delete_selection(bad):
+    snap = dict(matched=2, linked=1, by_fk=[1], rows=[dict(id=2, _linked=False)])
+    with pytest.raises(sql.Unclear):
+        sql.deletion_report(dict(refs=[("orders", "owner")], unlinked=True), snap | bad)
+
+
+def test_delete_without_incoming_keys():
+    snap = dict(matched=1, linked=0, by_fk=[], rows=[dict(code="abc", _linked=False)])
+    change = dict(refs=[], unlinked=False, pk="code", key_type=25)
+    assert sql.deletion_report(change, snap, 1, ["abc"])[1]["eligible"] == 1
+
+
+@pytest.mark.parametrize("filters", [{}, {"name":"abc"}, {"unknown":True}, {"id":None},
+                                     {"id":"1 OR 1=1"}, {"id":2**64}, {"id":[1,2]}])
+def test_delete_rejects_bad_filter_before_selection(filters):
+    pg = Postgres(None)
+    info = dict(ok=True, pk="id", cols={"id":23,"name":25}, triggers=None, refs=None)
+    pg.query = Mock(return_value=json.dumps([{"members":info}, "sig"]))
+    with pytest.raises(sql.Unclear):
+        pg.prepare(1, None, DELETE, dict(database="shop", table="members", equals=filters), target="test")
+    pg.query.assert_called_once()
+
+
+@pytest.mark.skipif(not os.getenv("PG_TEST_KEY"), reason="Нужна временная копия БД")
+def test_real_delete_new_dependency(tmp_path, monkeypatch):
+    path = tmp_path / "links.db"
+    initialize(path)
+    config = SSHConfig("target", "ops", Path("/run/lab-client/id_ed25519"))
+    fingerprint = os.environ["PG_TEST_KEY"]
+    with connection(path, write=True) as db:
+        db.execute("INSERT INTO ssh_hosts(host,port,fingerprint) VALUES ('target',22,?)", (fingerprint,))
+    target = "target:22 " + fingerprint
+    pg = Postgres(config, path)
+    tasks = Tasks(path)
+    task = tasks.ask("Удалить без ссылок")
+
+    def change(statement):
+        cmd = f'sudo -n -u postgres -- psql -X -v ON_ERROR_STOP=1 -d {DB} -c "{statement}"'
+        assert pg.remote(task, target, cmd, cmd).exit_code == 0
+
+    change("CREATE SCHEMA shop; CREATE TABLE shop.clients(k int primary key, demo boolean); "
+           "CREATE TABLE shop.basket(owner int references shop.clients); "
+           "INSERT INTO shop.clients SELECT i,true FROM generate_series(1,202) i; "
+           "INSERT INTO shop.basket SELECT i FROM generate_series(1,200) i; "
+           "INSERT INTO shop.basket VALUES (1),(1)")
+    view = dict(database=DB, schema="shop", table="clients", equals={"demo":True}, expected_ids=[201,202])
+    plan = pg.prepare(task, None, DELETE, view, target=target)
+    assert json.loads(plan.change)["dependencies"] == dict(matched=202, linked=200, eligible=2, by_fk=[200])
+    ops = Mock()
+    ops.investigate.return_value = plan
+    worker = Orchestrator(path, ops=ops, postgres=pg, verify=VerifyAgent(config, path))
+    assert worker.step()
+    tasks.approve(task)
+    backup = pg.backup
+
+    def concurrent(*args):
+        ref = backup(*args)
+        change("INSERT INTO shop.basket VALUES (202)")
+        return ref
+
+    monkeypatch.setattr(pg, "backup", concurrent)
+    assert worker.step()
+    assert tasks.status(task)[0]["state"] == "investigating"
+    assert pg.query(task, target, DB, "SELECT count(*) FROM shop.clients") == "202"
+    with connection(path) as db:
+        assert db.execute("SELECT result FROM operations WHERE task=?", (task,)).fetchone()[0] == "ROLLBACK"
+    with pytest.raises(sql.Unclear, match="Список ID"):
+        pg.prepare(task, None, DELETE, view, target=target)
