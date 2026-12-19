@@ -87,6 +87,11 @@ def outcome(db, task, target, plan, status, http=None):
         kind, slot = "data", f"{database}/{table}/{change['kind']}"
         method = "delete" if change["kind"] == "delete" else ("ledger" if "ledger" in change else "direct")
         facts = dict(database=database, table=table, verb=change["kind"], method=method)
+        if change.get("schema", "public") != "public":
+            if not _safe(change["schema"]):
+                return
+            facts["schema"] = change["schema"]
+            slot = change["schema"] + "/" + slot
     else:
         return
     # Ошибка не стирает историю ранее подтверждённого способа восстановления.

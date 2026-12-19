@@ -102,7 +102,9 @@ def selection(index, observations):
     checks = {o["name"] for n, o in observations.items() if n < index and not o["exit_code"]
               and not o["truncated"] and relation(o["args"]) == relation(args)}
     if not METADATA <= checks:
-        raise ValidationError("До выборки нужны четыре проверки метаданных этой таблицы")
+        missing = ", ".join(sorted(METADATA - checks))
+        raise ValidationError(f"До выбранного preview не выполнены {missing} для этой таблицы. "
+                              "Дополни недостающие проверки, затем получи новый preview и обнови selection_id и evidence.")
     rows = [json.loads(line) for line in chosen["stdout"].splitlines()]
     if not rows or not all(isinstance(row, dict) for row in rows):
         raise ValidationError("Нет строк выборки для подтверждения плана")
@@ -311,7 +313,10 @@ class OpsAgent:
                         args["with_total"] = True
                     result = diagnostic.run(name, **args)
                 except (ValueError, TypeError):
-                    payload = {"error": "Параметры отклонены. Проверь схему или уточни задачу."}
+                    message = "Параметры отклонены. Проверь схему или уточни задачу."
+                    if name == "preview":
+                        message += " Исключи имена, контакты и секреты. Для начисления достаточно первичного ключа и колонки баланса."
+                    payload = {"error": message}
                 except SSHError as exc:
                     raise OpsError(str(exc)) from None
                 else:

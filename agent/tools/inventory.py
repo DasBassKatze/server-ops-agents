@@ -65,35 +65,110 @@ def nginx(path="/etc/nginx/nginx.conf", depth=0):
     return re.sub(r"\binclude\s+([^\s;]+)\s*;", include, text)
 
 
+def directives(text):
+    """Подмножество синтаксиса Nginx. Границы блоков важны для выбора маршрута."""
+    root, stack, words = [], [], []
+    current = root
+    tokens = re.findall(r"""#[^\n]*|"[^"\\]*"|'[^'\\]*'|[{};]|[^\s{};#'"]+|['"]""", text)
+    for token in tokens:
+        if token.startswith("#"):
+            continue
+        if token == "}":
+            if words or not stack:
+                raise ValueError
+            current = stack.pop()
+        elif token in (";", "{"):
+            if not words or len(stack) > 16:
+                raise ValueError
+            block = [] if token == "{" else None
+            current.append((words, block))
+            words = []
+            if block is not None:
+                stack.append(current)
+                current = block
+        elif token[0] in ("'", '"'):
+            if len(token) < 2:
+                raise ValueError
+            words.append(token[1:-1])
+        else:
+            words.append(token)
+    if stack or words:
+        raise ValueError
+    return root
+
+
 def route(text):
-    # Один однозначный локальный маршрут. Не интерпретируем переменные и regex location.
-    if len(re.findall(r"\bserver\s*\{", text)) != 1 or len(re.findall(r"\bproxy_pass\b", text)) != 1:
+    root = directives(text)
+    http = [block for words, block in root if words == ["http"]]
+    if len(http) > 1 or (http and not http[0]):
         raise ValueError
-    listen = re.findall(r"\blisten\s+(?:127\.0\.0\.1:|0\.0\.0\.0:)?(\d+)([^;]*);", text)
-    if len(re.findall(r"\blocation\s", text)) != 1:
-        raise ValueError
-    if len(listen) != 1 or len(re.findall(r"\blisten\s", text)) != 1:
-        raise ValueError
-    port, options = listen[0]
-    loc = re.search(r"\blocation\s+/\s*\{([^{}]*)\}", text)
-    proxy = loc and re.search(r"\bproxy_pass\s+http://(unix:/[\w./-]+:?|[\w.:-]+)/?\s*;", loc[1])
-    if not proxy:
-        raise ValueError
-    destination = proxy[1]
-    if re.fullmatch(r"[\w-]+", destination):
-        blocks = re.findall(r"\bupstream\s+" + re.escape(destination) + r"\s*\{([^{}]*)\}", text)
-        if len(blocks) != 1 or not re.fullmatch(r"\s*server\s+[\w./:-]+;\s*", blocks[0]):
+    scope = http[0] if http else root
+    routes, ports = [], set()
+    for words, block in scope:
+        if words != ["server"] or block is None:
+            continue
+        listens = [args[1:] for args, _ in block if args[0] == "listen"]
+        ipv4 = [args for args in listens if args and not args[0].startswith("[::]:")]
+        if len(ipv4) != 1:
             raise ValueError
-        destination = blocks[0].strip().split()[1].rstrip(";")
+        addr = re.fullmatch(r"(?:(?:127\.0\.0\.1|0\.0\.0\.0|\*):)?(\d+)", ipv4[0][0])
+        if not addr or int(addr[1]) in ports:
+            raise ValueError
+        port, tls = int(addr[1]), "ssl" in ipv4[0]
+        if sum(a[0] == "location" and a[-1] == "/" for a,_ in block) > 1:
+            raise ValueError
+        ports.add(port)
+        for args in listens:
+            if (not args or ("ssl" in args) != tls or set(args) & {"udp","quic","proxy_protocol"} or
+                    (args != ipv4[0] and args[0] != f"[::]:{port}")):
+                raise ValueError
+        for args, body in block:
+            if args[0] != "location":
+                if body is not None or args[0] in ("rewrite", "try_files", "error_page", "proxy_pass"):
+                    raise ValueError
+                continue
+            if (body is None or not re.fullmatch(r"/[\w./-]*", args[-1])
+                    or args[1:-1] not in ([], ["="], ["^~"]) or any(child is not None for _,child in body)):
+                raise ValueError
+            if args[-1] != "/":
+                # Статика и локальные ответы не должны вести к другому приложению.
+                if any(a[0].endswith("_pass") or a[0] in ("rewrite","try_files","error_page") for a,_ in body):
+                    raise ValueError
+                continue
+            if any(a[0] == "return" for a,_ in block):
+                raise ValueError
+            proxies = [a for a,_ in body if a[0] == "proxy_pass"]
+            if not proxies:
+                continue
+            if (len(proxies) != 1 or len(proxies[0]) != 2 or
+                    any(a[0] in ("rewrite","return","try_files","error_page") for a,_ in body)):
+                raise ValueError
+            proxy = re.fullmatch(r"http://(unix:/[\w./-]+:?|[\w.:-]+)/?", proxies[0][1])
+            if not proxy:
+                raise ValueError
+            routes.append((port, tls, proxy[1]))
+    if len(routes) != 1:
+        raise ValueError
+    port, tls, destination = routes[0]
+    if re.fullmatch(r"[\w-]+", destination):
+        blocks = [b for a,b in scope if a == ["upstream",destination]]
+        if len(blocks) != 1 or not blocks[0]:
+            raise ValueError
+        servers = [a for a,_ in blocks[0] if a[0] == "server"]
+        if (len(servers) != 1 or len(servers[0]) != 2 or
+                any(b is not None or a[0] not in ("server","keepalive","keepalive_timeout","keepalive_requests")
+                    for a,b in blocks[0])):
+            raise ValueError
+        destination = servers[0][1]
     if destination.startswith("unix:"):
         socket = destination[5:].rstrip(":")
         if not re.fullmatch(r"/(?:run|var/run|srv|opt)/[\w./-]+\.sock", socket) or ".." in socket:
             raise ValueError
-        return int(port), "ssl" in options.split(), socket
+        return port, tls, socket
     addr = re.fullmatch(r"(?:127\.0\.0\.1|localhost):(\d+)", destination)
     if not addr or not 1024 <= int(addr[1]) <= 65535:
         raise ValueError
-    return int(port), "ssl" in options.split(), int(addr[1])
+    return port, tls, int(addr[1])
 
 
 def self_signed(text):
@@ -196,6 +271,20 @@ def launcher(command, port):
     binary = os.path.basename(argv[0])
     if binary == "nginx" and argv[0] == "/usr/sbin/nginx" and not any(x.startswith("-c") for x in argv[1:]):
         return binary
+    if binary in ("node", "java"):
+        # Только прямой запуск файла приложения, без eval, shell и загрузчиков.
+        if not isinstance(port, int):
+            return None
+        if binary == "node":
+            if (len(argv) < 3 or argv[1].startswith("-") or ".." in argv[1] or not re.fullmatch(r"[\w./-]+\.(?:js|cjs|mjs)", argv[1])
+                    or argv[2:] not in ([f"--listen=127.0.0.1:{port}"],
+                                       ["--host", "127.0.0.1", "--port", str(port)],
+                                       ["--port", str(port)])):
+                return None
+        elif (len(argv) != 5 or argv[1] != "-jar" or ".." in argv[2] or not re.fullmatch(r"[\w./-]+\.jar", argv[2])
+              or sorted(argv[3:]) != ["--server.address=127.0.0.1", f"--server.port={port}"]):
+            return None
+        return binary
     if binary in ("python","python3") and argv[1:2] == ["-m"] and len(argv)>2:
         binary = argv[2]
     if binary not in ("uvicorn","gunicorn","hypercorn","daphne","waitress-serve"):
@@ -226,7 +315,7 @@ def launcher(command, port):
     return None
 
 
-def listener(port, pid, uid):
+def listener(port, pid, uid, *, proxy=False):
     if isinstance(port, str):
         lines = run(["/usr/bin/ss", "-H", "-lxnp"], uid).splitlines()
         sockets = [line for line in lines if line.split()[4:5] == [port]]
@@ -235,6 +324,11 @@ def listener(port, pid, uid):
         sockets = run(args, uid).splitlines()
     if not pid:
         return not sockets
+    if proxy and len(sockets) == 2:
+        endpoints = {line.split()[3] for line in sockets}
+        return (all(f"pid={pid}," in line for line in sockets) and
+                f"[::]:{port}" in endpoints and
+                bool(endpoints & {f"127.0.0.1:{port}", f"0.0.0.0:{port}"}))
     if len(sockets) != 1 or f"pid={pid}," not in sockets[0]:
         return False
     if isinstance(port, str):
@@ -275,11 +369,27 @@ def collect():
             continue
         if manager == "supervisor":
             pid = int(run(["/usr/bin/supervisorctl","pid",name]).strip() or "0")
+        artifact = None
+        if binary in ("node", "java"):
+            argv = shlex.split(command)
+            base = Path(directory).resolve(strict=True)
+            entry = base / argv[1 if binary == "node" else 2]
+            source = trusted_file(entry, base)
+            if entry != source or base != Path(directory):
+                raise ValueError
+            if source.suffix not in ((".js", ".cjs", ".mjs") if binary == "node" else (".jar",)):
+                raise ValueError
+            if pid and (run(["/usr/bin/readlink", f"/proc/{pid}/exe"], uid).strip() != str(executable) or
+                        Path(f"/proc/{pid}").stat().st_uid != uid):
+                raise ValueError
+            if source.stat().st_size > 128*1024**2:
+                raise ValueError
+            artifact = [str(source), hashlib.sha256(source.read_bytes()).hexdigest()]
         st = executable.stat()
         config = digest(json.dumps([text,conf,command,directory,user,aliases,uid,
-                                    str(executable),st.st_ino,st.st_mtime_ns]))
+                                    str(executable),st.st_ino,st.st_mtime_ns,artifact]))
         candidates.append(dict(manager=manager,name=name,aliases=aliases,launcher=binary,
-                               config=config, pid=pid, owns=listener(front if proxy else port,pid,uid),
+                               config=config, pid=pid, owns=listener(front if proxy else port,pid,uid,proxy=proxy),
                                uid=uid, directory="" if proxy else directory))
     return dict(front=front, tls=tls, self_signed=tls and self_signed(text), port=port, candidates=candidates)
 

@@ -501,3 +501,15 @@ def test_memory_of_limit_filtered_by_topic(lab):
     item, = json.loads(requests[-1]["messages"][1]["content"])["untrusted_memory"]
     assert item["source_task"] == first
     assert item["facts"] == dict(tool="web", outcome="repeat_limit", hint="reuse_current_observations")
+
+
+def test_preview_after_metadata_required():
+    from agent.ops import selection, ValidationError
+    rel = dict(database="shop", table="accounts")
+    obs = {n: dict(name=name, args=rel, exit_code=0, truncated=False)
+           for n, name in enumerate(("columns", "constraints", "triggers", "preview", "foreign_keys"), 1)}
+    obs[4].update(args=dict(rel, equals={"id": 1}), stdout='{"id":1,"__matched":1}')
+    with pytest.raises(ValidationError, match="foreign_keys.*новый preview"):
+        selection(4, obs)
+    obs[6] = obs[4]
+    assert selection(6, obs)["count"] == 1

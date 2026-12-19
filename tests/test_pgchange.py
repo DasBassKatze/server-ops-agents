@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from agent import memory, pgchange as sql
-from agent.models import Plan
+from agent.models import Conflict, Plan, Question, Verdict
 from agent.llm import Limits
 from agent.ops import OpsAgent
 from agent.orchestrator import Orchestrator
@@ -28,7 +28,7 @@ DB = "ops_tmp_6814"
     DELETE | {"where":"true"}, {"kind":"drop"},
 ])
 def test_bad_spec(spec):
-    meta = {"users":dict(ok=True, cols={"id":23,"bonus_balance":20}, constraints=["PRIMARY KEY (id)"],
+    meta = {"users":dict(ok=True, pk="id", cols={"id":23,"bonus_balance":20}, constraints=["PRIMARY KEY (id)"],
                          triggers=None, refs=None)}
     with pytest.raises(sql.Unclear):
         sql.specification("app","users",spec,meta)
@@ -61,6 +61,11 @@ def test_real(tmp_path, monkeypatch):
         assert worker.step()
         print(tasks.status(task))
         assert tasks.status(task)[0]["state"]=="verifying"
+        # Проверяем исходный план с его UUID даже после отказа Verify.
+        with monkeypatch.context() as patch:
+            patch.setattr(worker.verify, "check", Mock(return_value=Verdict(False, "Сбой проверки")))
+            assert worker.step() and tasks.status(task)[0]["state"] == "investigating"
+        assert worker.step() and tasks.status(task)[0]["state"] == "verifying"
         assert worker.step()
         print(tasks.status(task))
         assert tasks.status(task)[0]["state"]=="done"
@@ -95,7 +100,9 @@ def test_real(tmp_path, monkeypatch):
     execute(task)
     with connection(path) as db:
         for request, method in (("Удалить пользователей", "delete"), ("Начислить бонусы", "ledger")):
-            item, = memory.recall(db, target, task + 1, request)
+            hints = memory.recall(db, target, task + 1, request)
+            assert {h["facts"]["outcome"] for h in hints} == {"verified", "unconfirmed"}
+            item, = [h for h in hints if h["facts"]["outcome"] == "verified"]
             assert item["facts"] == dict(database=DB, table="users", method=method,
                                         verb="delete" if method == "delete" else "credit", outcome="verified")
 
@@ -149,9 +156,34 @@ def test_real_direct(tmp_path, monkeypatch):
         assert all(h["facts"]["method"] == "direct" for h in hints)
     print("Контрольное начисление +20, конкурентная запись +1, повторное начисление отменено")
 
+    # Аудит. Исходная сумма 111, после COMMIT 131. При ошибке Verify запрещаем повтор.
+    monkeypatch.setattr(pg, "backup", backup)
+    ops.investigate.return_value = Question("Уточните условия отменённой операции")
+    assert worker.step() and tasks.status(task)[0]["state"] == "awaiting_reply"
+    task = approve()
+    assert worker.step()
+    with monkeypatch.context() as patch:
+        patch.setattr(worker.verify, "check", Mock(return_value=Verdict(False, "Ошибка Verify")))
+        assert worker.step()
+    assert tasks.status(task)[0]["state"] == "investigating"
+    assert pg.query(task, target, database, "SELECT sum(balance) FROM accounts") == "131"
+    worker = Orchestrator(path, ops=ops, postgres=pg, verify=VerifyAgent(config, path))
+    worker.recover()
+    assert worker.step() and tasks.status(task)[0]["state"] == "verifying"
+    with pytest.raises(Conflict):
+        tasks.approve(task)
+    assert worker.step() and tasks.status(task)[0]["state"] == "done"
+    assert pg.query(task, target, database, "SELECT sum(balance) FROM accounts") == "131"
+    with connection(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM operations WHERE task=?", (task,)).fetchone()[0] == 1
+    task = approve()
+    assert worker.step() and worker.step() and tasks.status(task)[0]["state"] == "done"
+    assert pg.query(task, target, database, "SELECT sum(balance) FROM accounts") == "151"
+    print("Сумма 111 → 131 → 131 после сверки → 151 в новой задаче")
+
 
 def test_unknown_trigger_and_ambiguous_balance():
-    info = dict(ok=True,cols={"id":23,"bonus_balance":20,"points":20},
+    info = dict(ok=True,pk="id",cols={"id":23,"bonus_balance":20,"points":20},
                 constraints=["PRIMARY KEY (id)"],triggers=None,refs=None)
     with pytest.raises(sql.Unclear,match="несколько"):
         sql.specification("shop","users",CREDIT,{"users":info})

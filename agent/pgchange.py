@@ -2,7 +2,7 @@
 import re
 import uuid
 
-from agent.redact import SENSITIVE
+from agent.redact import SENSITIVE, mask
 from agent.tools.postgres import identifier
 
 
@@ -21,8 +21,42 @@ def ident(name):
     return identifier(name)
 
 
-def table(name):
-    return 'public."' + ident(name) + '"'
+def namespace(value):
+    need(ident(value) != "information_schema")
+    return value
+
+
+def table(c, name):
+    return f'"{namespace(c.get("schema", "public"))}"."{ident(name)}"'
+
+
+def pk(c):
+    return ident(c.get("pk", "id"))
+
+
+def key_literal(c, value):
+    oid = c.get("key_type", 23)
+    if oid in (20, 21, 23):
+        need(type(value) is int and -(2**63) <= value < 2**63)
+        return str(value)
+    need(isinstance(value, str))
+    if oid == 2950:
+        need(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", value))
+        return f"'{uuid.UUID(value)}'::uuid"
+    need(oid in (25, 1043) and re.fullmatch(r"[A-Za-z0-9_-]{1,48}", value)
+         and mask(value) == value and not SENSITIVE.search(value))
+    return f"'{value}'"
+
+
+def selected_keys(c):
+    return ",".join(key_literal(c, row[pk(c)]) for row in c["rows"])
+
+
+BALANCES = {"balance","bonus_balance","points","bonuses","bonus_points",
+            "reward_points","loyalty_points","points_balance","reward_balance","loyalty_balance"}
+SAFE_TYPES = {16,20,21,23,25,700,701,1042,1043,1082,1114,1184,1700,2950}
+PRIVATE = {"ssn","passport","pin","key","hash","salt","name","full_name","username",
+           "first_name","last_name","login","birth_date"}
 
 
 def sha(expr):
@@ -32,12 +66,16 @@ def sha(expr):
 # Каталоги входят в контрольный снимок вместе с функциями триггеров.
 META = """SELECT jsonb_object_agg(c.relname,jsonb_build_object(
  'oid',c.oid,'ok',c.relkind='r' AND NOT c.relrowsecurity AND NOT c.relhassubclass
- AND NOT c.relispartition AND NOT c.relhasrules AND n.nspname='public',
+ AND NOT c.relispartition AND NOT c.relhasrules,
+ 'pk',(SELECT a.attname FROM pg_constraint k JOIN pg_attribute a
+ ON a.attrelid=k.conrelid AND a.attnum=k.conkey[1]
+ WHERE k.conrelid=c.oid AND k.contype='p' AND cardinality(k.conkey)=1),
  'cols',(SELECT jsonb_object_agg(attname,atttypid::int) FROM pg_attribute
  WHERE attrelid=c.oid AND attnum>0 AND NOT attisdropped),
  'constraints',(SELECT jsonb_agg(pg_get_constraintdef(oid) ORDER BY oid)
  FROM pg_constraint WHERE conrelid=c.oid),
- 'refs',(SELECT jsonb_agg(jsonb_build_array(conrelid::regclass::text,
+ 'refs',(SELECT jsonb_agg(jsonb_build_array((SELECT relname FROM pg_class child
+ WHERE child.oid=conrelid AND child.relnamespace=c.relnamespace),
  (SELECT attname FROM pg_attribute WHERE attrelid=conrelid AND attnum=conkey[1]),
  cardinality(conkey), (SELECT attname FROM pg_attribute WHERE attrelid=confrelid AND attnum=confkey[1]))
  ORDER BY oid) FROM pg_constraint WHERE confrelid=c.oid AND contype='f'),
@@ -46,23 +84,36 @@ META = """SELECT jsonb_object_agg(c.relname,jsonb_build_object(
  FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid JOIN pg_language l ON l.oid=p.prolang
  WHERE tgrelid=c.oid AND NOT tgisinternal)
  )) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
- WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND c.relkind IN ('r','p','f')"""
+ WHERE n.nspname = '{schema}' AND c.relkind IN ('r','p','f')"""
 
 
-def specification(database, name, spec, meta):
+def metadata(schema):
+    return META.format(schema=namespace(schema))
+
+
+def specification(database, name, spec, meta, schema="public"):
     need(ident(database) not in ("postgres", "template0", "template1"))
+    namespace(schema)
     need(isinstance(meta, dict) and 1 <= len(meta) <= 24 and ident(name) in meta)
-    for key, info in meta.items():
-        ident(key)
-        need(info["ok"] and info["cols"] and all(t in (16,20,21,23,25,700,701,1042,1043,1082,1114,1184,1700,2950)
-                                               for t in info["cols"].values()))
     info = meta[name]
     cols = info["cols"]
-    need("PRIMARY KEY (id)" in (info["constraints"] or []) and cols.get("id") in (20,21,23))
+    primary = info.get("pk")
+    need(primary and primary not in PRIVATE and cols.get(primary) in (20,21,23,2950,25,1043),
+         "Нужен простой первичный ключ поддерживаемого типа.")
+    key = dict(pk=ident(primary), key_type=cols[primary])
+    # Версии строк позволяют контролировать посторонние таблицы без вызова
+    # функций вывода пользовательских типов.
+    physical = []
+    for rel, item in meta.items():
+        ident(rel)
+        need(item["ok"] and item["cols"])
+        if not set(item["cols"].values()) <= SAFE_TYPES:
+            physical.append(rel)
+    need(name not in physical)
     need(not info["triggers"], "На целевой таблице есть пользовательские триггеры. Уточните их назначение.")
     refs = []
     for child, field, size, target in info["refs"] or []:
-        need(size == 1 and target == "id" and child in meta and child != name)
+        need(size == 1 and target == primary and child in meta and child != name and child not in physical)
         refs.append((ident(child), ident(field)))
     need(isinstance(spec, dict))
     if spec.get("kind") == "delete":
@@ -71,10 +122,13 @@ def specification(database, name, spec, meta):
         need(spec.get("kind") == "credit" and set(spec) == {"kind", "ids", "amount", "balance"})
         ids, amount, balance = spec["ids"], spec["amount"], ident(spec["balance"])
         need(isinstance(ids, list) and 1 <= len(ids) <= 100
-             and all(type(i) is int and 0 < i < 2**63 for i in ids) and len(ids) == len(set(ids)))
-        need(type(amount) is int and 0 < amount < 2**31 and cols.get(balance) in (20,21,23)
-             and balance in ("balance", "bonus_balance", "points", "bonuses", "bonus_points"))
-        need(len(set(cols) & {"balance","bonus_balance","points","bonuses","bonus_points"}) == 1,
+             and all(type(i) is str or (type(i) is int and i > 0) for i in ids)
+             and len(ids) == len(set(ids)))
+        for value in ids:
+            key_literal(key, value)
+        need(balance != primary and type(amount) is int and 0 < amount < 2**31 and cols.get(balance) in (20,21,23)
+             and balance in BALANCES)
+        need(len(set(cols) & BALANCES) == 1,
              "Обнаружено несколько балансов. Какой из них используется для начислений?")
         ledgers = []
         for child, field in refs:
@@ -88,14 +142,15 @@ def specification(database, name, spec, meta):
                  and not security and not config and lang == "plpgsql")
             # Принимаем только известные тела с однозначным пересчётом.
             body = " ".join(body.split())
-            simple = (f"BEGIN UPDATE {name} SET {balance} = {balance} + NEW.amount "
-                      f"WHERE id = NEW.{field}; RETURN NEW; END;")
+            dest = name if schema == "public" else f"{schema}.{name}"
+            simple = (f"BEGIN UPDATE {dest} SET {balance} = {balance} + NEW.amount "
+                      f"WHERE {primary} = NEW.{field}; RETURN NEW; END;")
             standard = (f"BEGIN IF TG_OP = 'UPDATE' AND NEW.{field} = OLD.{field} THEN "
-                        f"UPDATE {name} SET {balance} = {balance} - OLD.amount + NEW.amount "
-                        f"WHERE id = NEW.{field}; RETURN NULL; END IF; IF TG_OP <> 'INSERT' THEN "
-                        f"UPDATE {name} SET {balance} = {balance} - OLD.amount WHERE id = OLD.{field}; "
-                        f"END IF; IF TG_OP <> 'DELETE' THEN UPDATE {name} SET {balance} = {balance} + NEW.amount "
-                        f"WHERE id = NEW.{field}; END IF; RETURN NULL; END;")
+                        f"UPDATE {dest} SET {balance} = {balance} - OLD.amount + NEW.amount "
+                        f"WHERE {primary} = NEW.{field}; RETURN NULL; END IF; IF TG_OP <> 'INSERT' THEN "
+                        f"UPDATE {dest} SET {balance} = {balance} - OLD.amount WHERE {primary} = OLD.{field}; "
+                        f"END IF; IF TG_OP <> 'DELETE' THEN UPDATE {dest} SET {balance} = {balance} + NEW.amount "
+                        f"WHERE {primary} = NEW.{field}; END IF; RETURN NULL; END;")
             need(body in (simple, standard) and other["cols"].get("operation_id") == 2950
                  and "UNIQUE (operation_id)" in (other["constraints"] or [])
                  and other["cols"].get("amount") in (20,21,23) and "reason" in other["cols"],
@@ -108,12 +163,13 @@ def specification(database, name, spec, meta):
         else:
             need(not any(re.search("bonus|point|ledger|transaction|reward", t) for t in meta if t != name),
                  "Есть возможная таблица истории без подтверждённой связи. Уточните способ начисления.")
-    return dict(database=database, table=name, tables=sorted(meta), refs=refs, **spec)
+    return dict(database=database, schema=schema, table=name, tables=sorted(meta), refs=refs,
+                physical=physical, **key, **spec)
 
 
 def predicate(change):
     if change["kind"] == "credit":
-        return "t.id IN (" + ",".join(str(int(i)) for i in change["ids"]) + ")"
+        return f't."{pk(change)}" IN (' + ",".join(key_literal(change, i) for i in change["ids"]) + ")"
     filters = []
     for key, value in change["equals"].items():
         need(type(value) in (int, bool, str) and re.fullmatch(r"[\w .-]{1,64}", str(value)))
@@ -124,20 +180,22 @@ def predicate(change):
 
 
 def digest_tables(c, expected=False):
-    parts = [sha(f"({META})")]
+    parts = [sha("(" + metadata(c.get("schema", "public")) + ")")]
     for name in c["tables"]:
         where, row = "", "to_jsonb(t)"
+        if name in c.get("physical", []):
+            row = "jsonb_build_array(t.tableoid,t.ctid,t.xmin::text)"
         if name == c.get("ledger"):
             keys = ",".join(f"'{uuid.UUID(k)}'" for k in c["operations"])
             where = f" WHERE operation_id NOT IN ({keys}) OR operation_id IS NULL"
         if expected and name == c["table"]:
-            ids = ",".join(str(int(r["id"])) for r in c["rows"])
+            ids = selected_keys(c)
             if c["kind"] == "delete":
-                where = f" WHERE id NOT IN ({ids})"
+                where = f' WHERE "{pk(c)}" NOT IN ({ids})'
             else:
                 col = ident(c["balance"])
-                row = f"""CASE WHEN id IN ({ids}) THEN to_jsonb(t)||jsonb_build_object('{col}',t."{col}"+{int(c['amount'])}) ELSE to_jsonb(t) END"""
-        parts.append(f"(SELECT coalesce(string_agg(h,'' ORDER BY h),'') FROM (SELECT {sha(row)} h FROM {table(name)} t{where}) q)")
+                row = f"""CASE WHEN "{pk(c)}" IN ({ids}) THEN to_jsonb(t)||jsonb_build_object('{col}',t."{col}"+{int(c['amount'])}) ELSE to_jsonb(t) END"""
+        parts.append(f"(SELECT coalesce(string_agg(h,'' ORDER BY h),'') FROM (SELECT {sha(row)} h FROM {table(c, name)} t{where}) q)")
     return sha(" || ':' || ".join(parts))
 
 
@@ -148,36 +206,37 @@ def ledger_test(c, after):
     for i, key in zip(c["ids"], c["operations"], strict=True):
         check = f"operation_id='{uuid.UUID(key)}'"
         if after:
-            check += f""" AND "{ident(c['fk'])}"={int(i)} AND amount={int(c['amount'])} AND reason='approved bonus'"""
-        terms.append(("" if after else "NOT ") + f"EXISTS(SELECT FROM {table(c['ledger'])} WHERE {check})")
+            check += f""" AND "{ident(c['fk'])}"={key_literal(c, i)} AND amount={int(c['amount'])} AND reason='approved bonus'"""
+        terms.append(("" if after else "NOT ") + f"EXISTS(SELECT FROM {table(c, c['ledger'])} WHERE {check})")
     return " AND ".join(terms)
 
 
 def selection_sql(c, cols):
-    links = " OR ".join(f'EXISTS(SELECT FROM {table(n)} d WHERE d."{ident(f)}"=t.id)' for n,f in c["refs"]) or "false"
+    links = " OR ".join(f'EXISTS(SELECT FROM {table(c, n)} d WHERE d."{ident(f)}"=t."{pk(c)}")' for n,f in c["refs"]) or "false"
     where = predicate(c)
     if c.get("unlinked"):
         where += f" AND NOT ({links})"
-    safe = [k for k,v in cols.items() if v in (16,20,21,23) and not SENSITIVE.search(k)
-            and k not in {"ssn","passport","pin","key","hash","salt"}]
+    safe = [k for k,v in cols.items() if (v in (16,20,21,23) or k == pk(c))
+            and not SENSITIVE.search(k) and k not in PRIVATE]
     projection = ",".join(f"""'{ident(k)}',t."{k}" """ for k in safe)
-    return f"""SELECT jsonb_build_object('schema',{sha(f"({META})")},'before',{digest_tables(c)},'free',{ledger_test(c,False)},
-    'rows',(SELECT jsonb_agg(r ORDER BY id) FROM
-    (SELECT id,jsonb_build_object({projection},'_linked',({links})) r
-    FROM {table(c['table'])} t WHERE {where} LIMIT 101) q))"""
+    meta = metadata(c.get("schema", "public"))
+    return f"""SELECT jsonb_build_object('schema',{sha(f"({meta})")},'before',{digest_tables(c)},'free',{ledger_test(c,False)},
+    'rows',(SELECT jsonb_agg(r ORDER BY sort_key) FROM
+    (SELECT t."{pk(c)}" AS sort_key,jsonb_build_object({projection},'_linked',({links})) r
+    FROM {table(c, c['table'])} t WHERE {where} LIMIT 101) q))"""
 
 
 def mutation(c):
-    ids = ",".join(str(int(r["id"])) for r in c["rows"])
+    ids = selected_keys(c)
     if c["kind"] == "delete":
-        return f"DELETE FROM {table(c['table'])} WHERE id IN ({ids})"
+        return f'DELETE FROM {table(c, c["table"])} WHERE "{pk(c)}" IN ({ids})'
     amount = int(c["amount"])
     if "ledger" in c:
-        values = ",".join(f"({int(i)},{amount},'approved bonus','{uuid.UUID(k)}')"
+        values = ",".join(f"({key_literal(c,i)},{amount},'approved bonus','{uuid.UUID(k)}')"
                           for i,k in zip(c["ids"], c["operations"], strict=True))
-        return f"""INSERT INTO {table(c['ledger'])} ("{ident(c['fk'])}",amount,reason,operation_id) VALUES {values}"""
+        return f"""INSERT INTO {table(c, c['ledger'])} ("{ident(c['fk'])}",amount,reason,operation_id) VALUES {values}"""
     col = ident(c["balance"])
-    return f"""UPDATE {table(c['table'])} SET "{col}"="{col}"+{amount} WHERE id IN ({ids})"""
+    return f"""UPDATE {table(c, c['table'])} SET "{col}"="{col}"+{amount} WHERE "{pk(c)}" IN ({ids})"""
 
 
 def matches(c, after):
@@ -187,7 +246,7 @@ def matches(c, after):
 
 
 def transaction(c):
-    locks = ",".join(map(table,c["tables"]))
+    locks = ",".join(table(c, name) for name in c["tables"])
     return f"""LOCK TABLE {locks} IN SHARE ROW EXCLUSIVE MODE;
 SELECT {matches(c,False)} AS valid
 \\gset

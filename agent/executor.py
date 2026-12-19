@@ -5,7 +5,7 @@ from agent.journal import record
 from agent.models import Conflict, Plan, State
 from agent.services import Manager, ServiceOperation, Verb, observe
 from agent.storage import DATABASE, connection
-from agent.tasks import current_plan, task_row
+from agent.tasks import check_replay, current_plan, task_row
 from agent.tools import Diagnostics, SSHError
 from agent.tools.ssh import _exchange, _Trust, identity
 
@@ -38,6 +38,7 @@ class Executor:
             raise Conflict("Операция отличается от одобренной")
         if db.execute("SELECT 1 FROM operations WHERE task=? AND version=?", (task, version)).fetchone():
             raise Conflict("Операция уже зарегистрирована")
+        check_replay(db, task, plan)
         if time.time() >= stored["expires_at"]:
             raise Stale("Истёк срок действия плана.")
 

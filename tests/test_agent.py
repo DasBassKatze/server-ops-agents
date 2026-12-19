@@ -150,7 +150,7 @@ def test_dialog_and_restarts(cli, path):
             db.execute("UPDATE plans SET body='{}'")
 
 
-def test_verify_requires_new_approval(cli, path):
+def test_verify_blocks_duplicate_data_plan(cli, path):
     s = Scenario()
     worker = s.worker(path)
     task = cli("ask", "задача")
@@ -161,7 +161,8 @@ def test_verify_requires_new_approval(cli, path):
     worker.step()
     assert "investigating" in cli("status")
     worker.step()
-    assert "№2" in cli("status")
+    assert "failed" in cli("status")
+    cli("approve", task, code=2)
     assert not worker.step() and s.calls.count("execute") == 1
 
 

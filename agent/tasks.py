@@ -1,7 +1,7 @@
 import time
 
 from agent.journal import record
-from agent.models import Conflict, State, check_transition, digest, required
+from agent.models import Conflict, Plan, State, check_transition, digest, required
 from agent.storage import DATABASE, connection
 
 
@@ -36,6 +36,26 @@ def current_plan(db, row, *, approved=False):
     ).fetchone():
         raise Conflict("Нет согласования для этой версии плана")
     return plan
+
+
+def check_replay(db, task, plan):
+    """Проверяется также под BEGIN IMMEDIATE непосредственно перед отправкой."""
+    rows = db.execute("""SELECT version,state,result FROM operations
+                         WHERE task=? ORDER BY version""", (task,))
+    for op in rows:
+        if op["state"] == "completed" and op["result"] == "ROLLBACK":
+            continue
+        if op["state"] != "completed":
+            raise Conflict("Исход предыдущей операции неизвестен. Повтор заблокирован.")
+        previous = Plan.load(current_plan(db, {"id": task, "version": op["version"]}, approved=True)["body"])
+        if previous.target != plan.target:
+            raise Conflict("После исполнения операции нельзя сменить сервер в этой задаче.")
+        if previous.data_change or plan.data_change:
+            # Новый фильтр, список ID или UUID не должны открывать вторую запись.
+            raise Conflict("В задаче уже выполнена операция. Для изменения данных нужна отдельная задача.")
+        if not previous.operation or not plan.operation or (
+                set(previous.operation.proof.aliases) & set(plan.operation.proof.aliases)):
+            raise Conflict("Службой уже управляли в этой задаче. Повтор заблокирован.")
 
 
 def invalidate(db, row, reason=""):
@@ -90,6 +110,8 @@ class Tasks:
             if kind == "approval" and plan["expires_at"] <= time.time():
                 invalidate(db, row)
             else:
+                if kind == "approval":
+                    check_replay(db, task, Plan.load(plan["body"]))
                 db.execute(
                     "INSERT INTO decisions(task,version,digest,decision,reason) VALUES (?,?,?,?,?)",
                     (task, row["version"], plan["digest"], kind, reason),

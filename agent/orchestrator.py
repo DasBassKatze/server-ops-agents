@@ -8,7 +8,7 @@ from agent.llm import OpsError
 from agent.journal import record
 from agent.models import Conflict, NoChanges, Plan, Question, State, Verdict, digest, required
 from agent.storage import DATABASE, connection
-from agent.tasks import current_plan, invalidate, move, task_row
+from agent.tasks import check_replay, current_plan, invalidate, move, task_row
 
 
 class Ops(Protocol):
@@ -80,8 +80,7 @@ class Orchestrator:
                     self._fail(db, row, message)
         return True
 
-    @staticmethod
-    def _fail(db, row, message):
+    def _fail(self, db, row, message):
         unknown = db.execute(
             "UPDATE operations SET state='unknown' WHERE task=? AND version=? AND state='started'",
             (row["id"], row["version"]),
@@ -95,8 +94,38 @@ class Orchestrator:
             if plan:
                 memory.outcome(db, row["id"], plan.target, plan, "unknown")
             message = "Результат операции неизвестен. Автоповтор запрещён, нужна ручная проверка."
+            if plan and plan.change and self.postgres and self.verify:
+                message = "Исход транзакции неизвестен. Назначена сверка без повторной записи."
+                move(db, row, State.VERIFYING, message)
+                record(db, row["id"], "system", "result", message, version=row["version"])
+                return
         move(db, row, State.FAILED, message)
         record(db, row["id"], "system", "result", message, version=row["version"])
+
+    def _reconcile(self, row, plan):
+        task, version = row["id"], row["version"]
+        result = self.postgres.reconcile(task, plan)
+        messages = {
+            "expected": "Состояние соответствует согласованному результату. Требуется независимая проверка.",
+            "original": "Виден исходный снимок. Завершение транзакции не доказано.",
+            "different": "Состояние отличается от обоих снимков.",
+            "unavailable": "Не удалось получить достоверный снимок.",
+        }
+        with connection(self.path, write=True) as db:
+            if task_row(db, task)["revision"] != row["revision"]:
+                raise Conflict("Задача уже изменилась")
+            message = "Сверка PostgreSQL. " + messages[result]
+            record(db, task, "ops", "result", message, version=version,
+                   details={"reconciliation": result})
+            if result != "expected":
+                self._fail(db, row, message + " Повтор заблокирован. Нужна ручная проверка.")
+                return False
+            db.execute("UPDATE operations SET state='completed',result=? "
+                       "WHERE task=? AND version=? AND state='unknown'",
+                       ("Ожидаемое состояние подтверждено сверкой", task, version))
+            if row["state"] == State.INVESTIGATING:
+                move(db, row, State.VERIFYING, message)
+        return True
 
     def _investigate(self, row):
         task = row["id"]
@@ -104,6 +133,14 @@ class Orchestrator:
             history = [dict(e) for e in db.execute(
                 "SELECT actor,type,content,version FROM events WHERE task=? ORDER BY id", (task,)
             )]
+            executed = db.execute("SELECT 1 FROM operations WHERE task=? AND version=? "
+                                  "AND state='completed' AND result IS NOT 'ROLLBACK'",
+                                  (task, row["version"])).fetchone()
+            prior = Plan.load(current_plan(db, row, approved=True)["body"]) if executed else None
+        if prior and prior.change and self.postgres:
+            # После отрицательного Verify Ops сверяет исходный план, не формирует новый.
+            self._reconcile(row, prior)
+            return
         answer = self.ops.investigate(task, row["request"], history)
         with connection(self.path, write=True) as db:
             if isinstance(answer, Question):
@@ -120,6 +157,11 @@ class Orchestrator:
                 return
             if not isinstance(answer, Plan):
                 raise Conflict("Ожидался вопрос или план")
+            try:
+                check_replay(db, task, answer)
+            except Conflict as exc:
+                self._fail(db, row, str(exc))
+                return
             version = row["version"] + 1
             body = answer.serialize()
             expires = int(time.time()) + self.ttl
@@ -180,6 +222,7 @@ class Orchestrator:
             if not valid or time.time() >= stored["expires_at"]:
                 invalidate(db, row)
                 return
+            check_replay(db, task, plan)
             db.execute("INSERT INTO operations(task,version,state,backup_ref) VALUES (?,?,'started',?)",
                        (task, version, backup))
         self._completed(row, required(self.data_executor.execute(plan)))
@@ -203,12 +246,16 @@ class Orchestrator:
     def _verify_operation(self, row):
         with connection(self.path) as db:
             plan = current_plan(db, row, approved=True)
-            if not db.execute(
-                "SELECT 1 FROM operations WHERE task=? AND version=? AND state='completed'",
-                (row["id"], row["version"]),
-            ).fetchone():
-                raise Conflict("Нет результата исполнения")
+            op = db.execute("SELECT state,result FROM operations WHERE task=? AND version=?",
+                            (row["id"], row["version"])).fetchone()
         approved = Plan.load(plan["body"])
+        if not op or op["result"] == "ROLLBACK":
+            raise Conflict("Нет результата исполнения")
+        if op["state"] == "unknown" and approved.change and self.postgres:
+            if not self._reconcile(row, approved):
+                return None
+        elif op["state"] != "completed":
+            raise Conflict("Нет результата исполнения")
         return approved, self.verify.check(row["id"], row["request"], approved)
 
     def _verify(self, row):
@@ -217,13 +264,22 @@ class Orchestrator:
             verdict = self.reviewer.check_no_changes(
                 row["id"], row["request"], row["review_target"], bool(row["insecure"]))
         else:
-            plan, verdict = self._verify_operation(row)
+            checked = self._verify_operation(row)
+            if checked is None:
+                return
+            plan, verdict = checked
         if not isinstance(verdict, Verdict) or type(verdict.passed) is not bool:
             raise Conflict("Неверный результат проверки")
         with connection(self.path, write=True) as db:
             state = State.DONE if verdict.passed else State.INVESTIGATING
             memory.outcome(db, row["id"], plan.target if plan else row["review_target"], plan,
                            "verified" if verdict.passed else "unconfirmed", verdict.http)
-            move(db, row, state, verdict.message)
+            message = verdict.message
+            if (not verdict.passed and plan and plan.change and db.execute(
+                    "SELECT 1 FROM events WHERE task=? AND version=? AND type='verify'",
+                    (row["id"], row["version"])).fetchone()):
+                state = State.FAILED
+                message += " Повторная проверка не пройдена. Запись заблокирована, нужна ручная сверка."
+            move(db, row, state, message)
             record(db, row["id"], "verify", "verify", verdict.message, version=row["version"])
             record(db, row["id"], "system", "result", state, version=row["version"])

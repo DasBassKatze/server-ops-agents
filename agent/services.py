@@ -93,7 +93,7 @@ class Proof:
         if (not (tcp or unix)
                 or type(self.pid) is not int or self.pid < 0
                 or not re.fullmatch("[0-9a-f]{64}", self.config)
-                or self.launcher not in ("nginx","uvicorn","gunicorn","hypercorn","daphne","waitress-serve")):
+                or self.launcher not in ("nginx","uvicorn","gunicorn","hypercorn","daphne","waitress-serve","node","java")):
             raise ValueError("Недостаточно доказательств")
         if type(self.uid) is not int or self.uid < 0:
             raise ValueError("Недопустимый UID")

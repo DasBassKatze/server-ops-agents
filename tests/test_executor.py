@@ -259,7 +259,9 @@ def test_verify_rejects_bad_postcondition(env, fault):
         e.pid = 55
     assert e.worker.step() and e.state() == "verifying"
     assert e.worker.step() and e.state() == "investigating"
-    assert e.worker.step() and e.state() == "awaiting_approval"
+    assert e.worker.step() and e.state() == "failed"
+    with pytest.raises(Conflict):
+        e.tasks.approve(e.task)
     assert len(e.commands) == 1
 
 
@@ -313,3 +315,20 @@ def test_memory_only_verified_repair(env, http):
                                      port=443, before="stopped", http_before=502, http_after=http,
                                      outcome="verified" if http == 200 else "unconfirmed")
         assert not recall(db, plan.target, 2, "начисли бонусы")
+
+
+def test_replay_under_another_alias_and_verb(env):
+    from agent.tasks import check_replay
+    e = env
+    first = e.prepare("systemd", "shop", "start")
+    assert e.worker.step() and e.worker.step()
+    args, observations = build("systemd", "shop", "restart")
+    second = propose(args, observations, first.target)
+    op = second.operation
+    renamed = replace(op, name="store", proof=replace(op.proof, aliases=("shop", "store")))
+    plan = replace(second, operation=renamed, action=renamed.describe(),
+                   fingerprint=second.before.fingerprint(first.target, renamed))
+    with connection(e.db) as db:
+        with pytest.raises(Conflict, match="Повтор"):
+            check_replay(db, e.task, plan)
+    assert len(e.commands) == 1

@@ -1,0 +1,49 @@
+services:
+  keygen:
+    image: ${COMPOSE_PROJECT_NAME}-web
+    pull_policy: never
+    network_mode: none
+    entrypoint: ["/usr/local/bin/keygen.sh"]
+    volumes: [client:/client, public:/public]
+  target:
+    build: .
+    image: ${COMPOSE_PROJECT_NAME}-web
+    pull_policy: never
+    depends_on:
+      keygen:
+        condition: service_completed_successfully
+    networks: [lab]
+    volumes: [public:/etc/lab-public:ro, identity:/var/lib/lab-identity, db:/var/lib/postgresql]
+    healthcheck:
+      test: ["CMD", "curl", "-kfSs", "https://127.0.0.1:9443/"]
+      interval: 3s
+      timeout: 3s
+      retries: 12
+  agent:
+    build:
+      context: ../..
+      dockerfile: agent/Dockerfile
+    environment:
+      LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      POLZA_API_KEY: ${POLZA_API_KEY:-}
+      TARGET_SSH_HOST: target
+      TARGET_SSH_USER: ops
+      TARGET_SSH_KEY: /run/key/id_ed25519
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [lab, api]
+    volumes: [client:/run/key:ro, tasks:/var/lib/agent, journal:/var/log/agent, backups:/var/backups/agent]
+networks:
+  lab:
+    internal: true
+  api: {}
+volumes:
+  client:
+  public:
+  identity:
+  db:
+  journal:
+  tasks:
+  backups:

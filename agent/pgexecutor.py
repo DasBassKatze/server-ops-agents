@@ -8,14 +8,16 @@ import uuid
 from dataclasses import replace
 from pathlib import Path
 
+import paramiko
+
 from agent import pgchange as sql
 from agent.executor import Stale
 from agent.journal import record
 from agent.llm import OpsError
 from agent.models import Conflict, State, Verdict
 from agent.storage import DATABASE, connection
-from agent.tasks import current_plan, task_row
-from agent.tools.ssh import Result, _Trust, _exchange, identity
+from agent.tasks import check_replay, current_plan, task_row
+from agent.tools.ssh import Result, SSHError, _Trust, _exchange, identity
 
 BACKUPS = Path("/var/backups/agent")
 
@@ -93,14 +95,16 @@ class Postgres:
 
     def prepare(self, task, plan, spec, preview):
         db, name = preview["database"], preview["table"]
-        sql.need(preview.get("schema","public") == "public" and "id" in preview["columns"])
+        schema = sql.namespace(preview.get("schema", "public"))
         sql.need(sql.ident(db) not in ("postgres","template0","template1"))
 
         def read(query, audit=None):
             return json.loads(self.query(task, plan.target, db, query, audit=audit))
 
-        meta, signature = read(f"SELECT jsonb_build_array(m,{sql.sha('m')}) FROM (SELECT ({sql.META}) AS m) q")
-        c = sql.specification(db, name, spec, meta)
+        meta, signature = read(f"SELECT jsonb_build_array(m,{sql.sha('m')}) FROM (SELECT ({sql.metadata(schema)}) AS m) q")
+        c = sql.specification(db, name, spec, meta, schema)
+        primary = c["pk"]
+        sql.need(primary in preview["columns"], "Уточните выборку с первичным ключом таблицы.")
         if c["kind"] == "delete":
             c["equals"] = preview["equals"]
         snap = read(sql.selection_sql(c, meta[name]["cols"]),
@@ -108,6 +112,8 @@ class Postgres:
         sql.need(signature == snap["schema"], "Структура изменилась. Повторить диагностику?")
         rows = snap["rows"]
         sql.need(rows and len(rows) <= 100 and snap["free"], "Уточните выборку от 1 до 100 строк.")
+        for row in rows:
+            sql.key_literal(c, row[primary])
         c.update(rows=rows, before=snap["before"])
         changes = []
         if c["kind"] == "delete":
@@ -116,7 +122,7 @@ class Postgres:
             action = "Удалить записи без зависимостей"
             criteria = dict(equals=c["equals"], unlinked=c["unlinked"])
         else:
-            sql.need(sorted(c["ids"]) == [r["id"] for r in rows], "Некоторые ID отсутствуют. Уточните список.")
+            sql.need(set(c["ids"]) == {r[primary] for r in rows} and len(rows) == len(c["ids"]), "Некоторые ID отсутствуют. Уточните список.")
             action = f"Начислить по {c['amount']} в {c['balance']}"
             action += f" через {c['ledger']}" if "ledger" in c else " прямым обновлением"
             criteria = {"ids": c["ids"]}
@@ -128,16 +134,16 @@ class Postgres:
                 sql.need(type(row[balance]) is int)
                 item["после"] = {balance:row[balance]+c["amount"]}
                 if "ledger" in c:
-                    item["operation_id"] = c["operations"][c["ids"].index(row["id"])]
+                    item["operation_id"] = c["operations"][c["ids"].index(row[primary])]
                     item["reason"] = "approved bonus"
             changes.append(dump(item))
         expected = read(f"SELECT jsonb_build_array({sql.digest_tables(c)}, {sql.digest_tables(c,True)})")
         sql.need(expected[0] == c["before"], "Данные изменились во время диагностики. Повторить выборку?")
         c["after"] = expected[1]
         return replace(plan, change=dump(c), fingerprint=c["before"], count=len(rows),
-                       selection=f"{db}.public.{name} {dump(criteria)}\n" + "\n".join(changes),
+                       selection=f"{db}.{schema}.{name} {dump(criteria)}\n" + "\n".join(changes),
                        action=action, examples=tuple(changes[:3]),
-                       risk=plan.risk + " На время проверки блокируется запись во все прикладные таблицы.",
+                       risk=plan.risk + " На время проверки блокируется запись в таблицы выбранной схемы.",
                        rollback="До COMMIT — ROLLBACK. После — восстановить дамп в отдельную БД, "
                                 "сравнить и перенести исходные записи с отдельным согласованием.")
 
@@ -169,6 +175,7 @@ class Postgres:
             if stored["body"] != plan.serialize() or db.execute(
                     "SELECT 1 FROM operations WHERE task=? AND version=?", (task,version)).fetchone():
                 raise Conflict("Повтор или подмена операции")
+            check_replay(db, task, plan)
             if time.time() >= stored["expires_at"]:
                 raise Stale("Срок плана истёк.")
 
@@ -197,12 +204,23 @@ class Postgres:
             raise OpsError("Исход транзакции неизвестен.")
         return True
 
+    def reconcile(self, task, plan):
+        """Единый снимок READ ONLY. Даже исходный снимок не доказывает ROLLBACK."""
+        c = json.loads(plan.change)
+        query = (f"SELECT CASE WHEN {sql.matches(c, True)} THEN 'expected' "
+                 f"WHEN {sql.matches(c, False)} THEN 'original' ELSE 'different' END")
+        try:
+            result = self.query(task, plan.target, c["database"], query)
+        except (Stale, OpsError, OSError, EOFError, paramiko.SSHException, SSHError):
+            return "unavailable"
+        return result if result in ("expected", "original", "different") else "unavailable"
+
     def verify(self, task, plan):
         c = json.loads(plan.change)
         try:
             result = self.query(task,plan.target,c["database"],"SELECT "+sql.matches(c,True), actor="verify")
-        except (Stale, OpsError):
+        except (Stale, OpsError, OSError, EOFError, paramiko.SSHException, SSHError):
             return Verdict(False,"Verify не смог подтвердить результат PostgreSQL.")
         if result != "t":
             return Verdict(False,"Verify обнаружил расхождение данных или зависимостей.")
-        return Verdict(True,f"Verify подтвердил изменения для {plan.count} записей и сохранность остальных данных.")
+        return Verdict(True,f"Verify подтвердил изменения для {plan.count} записей и сохранность остальных проверенных данных схемы.")
