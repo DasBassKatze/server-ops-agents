@@ -99,3 +99,6 @@ dumps/
 journal.jsonl
 !/examples/**/*.jsonl
 raw-logs/
+
+# Синтетическая схема изолированного стенда переносимости
+!tests/portable/init.sql
