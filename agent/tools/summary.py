@@ -1,4 +1,5 @@
 """В журнал попадают только численные показатели и известные категории."""
+import json
 import re
 from collections import Counter
 
@@ -42,7 +43,15 @@ def nginx_count(stdout):
 def summary(tool, result):
     out = result.stdout
     data = {"lines": len(out.splitlines()), "truncated": result.truncated}
-    if tool == "web":
+    if tool == "discover_services":
+        try:
+            inventory = json.loads(out)
+            data["candidates"] = len(inventory["candidates"])
+            data["listeners_confirmed"] = sum(i["owns"] is True and i["pid"] > 0
+                                              for i in inventory["candidates"])
+        except (ValueError, KeyError, TypeError):
+            data["error"] = "unconfirmed"
+    elif tool == "web":
         data["http_status"] = http_status(out)
         if result.exit_code:
             data["error"] = {60: "tls_certificate", 7: "connect", 28: "timeout",

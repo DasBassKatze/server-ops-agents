@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 
 
@@ -54,6 +54,8 @@ def validate_name(name):
 
 
 def managed_services():
+    if "MANAGED_SERVICES" not in os.environ:
+        return None
     policy = {}
     raw = os.getenv("MANAGED_SERVICES", "").strip()
     if not raw:
@@ -70,38 +72,143 @@ def managed_services():
     return policy
 
 
+class Unconfirmed(ValueError):
+    """Нет однозначной связи с приложением."""
+
+
+@dataclass(frozen=True)
+class Proof:
+    port: int | str
+    launcher: str
+    aliases: tuple[str, ...]
+    config: str
+    pid: int
+    uid: int
+    directory: str
+
+    def __post_init__(self):
+        tcp = type(self.port) is int and 1024 <= self.port <= 65535
+        unix = (isinstance(self.port, str) and ".." not in self.port
+                and re.fullmatch(r"/(?:run|var/run|srv|opt)/[\w./-]+\.sock", self.port))
+        if (not (tcp or unix)
+                or type(self.pid) is not int or self.pid < 0
+                or not re.fullmatch("[0-9a-f]{64}", self.config)
+                or self.launcher not in ("nginx","uvicorn","gunicorn","hypercorn","daphne","waitress-serve")):
+            raise ValueError("Недостаточно доказательств")
+        if type(self.uid) is not int or self.uid < 0:
+            raise ValueError("Недопустимый UID")
+        if self.launcher != "nginx" and (not self.uid or ".." in self.directory
+                or not re.fullmatch(r"/[A-Za-z0-9_./-]{1,180}", self.directory)):
+            raise ValueError("Не подтверждены пользователь или каталог приложения")
+        for alias in self.aliases:
+            validate_name(alias)
+
+    def describe(self):
+        socket = f"слушатель принадлежит PID {self.pid}" if self.pid else "нет слушателя, служба остановлена"
+        address = f"порт {self.port}" if isinstance(self.port, int) else f"Unix-сокет {self.port}"
+        process = f", UID {self.uid}, каталог {self.directory}" if self.directory else ""
+        return (f"Nginx / → {address}, запуск {self.launcher}{process}, {socket}. "
+                f"Имена — {', '.join(self.aliases)}. SHA-256 конфигурации — {self.config}")
+
+
+def candidates(inventory):
+    """Сначала проверяем неоднозначность и запреты, затем применяем фильтр оператора."""
+    policy = managed_services()
+    if policy == {}:
+        return {}
+    front, tls, port = inventory["front"], inventory["tls"], inventory["port"]
+    if type(tls) is not bool or front == port:
+        raise ValueError
+    endpoint = Endpoint("https" if tls else "http", front, "/", tls and inventory.get("self_signed") is True)
+    services = {}
+    seen = set()
+    names = set()
+    for item in inventory["candidates"]:
+        manager = Manager(item["manager"])
+        name = item["name"]
+        validate_name(name)
+        if not isinstance(item["aliases"], list) or len(item["aliases"]) > 16:
+            raise ValueError
+        aliases = tuple(sorted(item["aliases"]))
+        if (name not in aliases or len(set(aliases)) != len(aliases)
+                or names.intersection(aliases) or (manager == Manager.SUPERVISOR and aliases != (name,))):
+            raise ValueError
+        names.update(aliases)
+        proof = Proof(port, item["launcher"], aliases, item["config"], item["pid"],
+                      item["uid"], item["directory"])
+        proxy = name == "nginx"
+        if (proof.launcher == "nginx") != proxy or proxy in seen:
+            raise Unconfirmed("Неоднозначная связь служб с Nginx. Уточните приложение и проверьте настройки запуска.")
+        seen.add(proxy)
+        if item["owns"] is not True:
+            raise Unconfirmed("Не подтверждён владелец порта или сокета. Уточните назначение службы.")
+        key = f"{manager}:{name}"
+        if policy is not None and key not in policy:
+            continue
+        web = endpoint if policy is None else policy[key]
+        if ((web.scheme, web.port) != (endpoint.scheme, endpoint.port)
+                or (web.insecure and not endpoint.insecure)):
+            continue
+        services[key] = {"web": asdict(web), "proof": asdict(proof)}
+    return services
+
+
+def discovered(result):
+    if result.exit_code or result.truncated:
+        raise Unconfirmed("Не удалось проверить принадлежность службы. Уточните маршрут приложения.")
+    try:
+        return candidates(json.loads(result.stdout))
+    except Unconfirmed:
+        raise
+    except (ValueError, KeyError, TypeError):
+        raise Unconfirmed("Не подтверждена безопасная связь с Nginx. Уточните приложение и его настройки.") from None
+
+
 @dataclass(frozen=True)
 class ServiceOperation:
     manager: Manager
     name: str
     verb: Verb
     endpoint: Endpoint
+    proof: Proof
 
     def __post_init__(self):
         validate_name(self.name)
         if not (isinstance(self.manager, Manager) and isinstance(self.verb, Verb)
-                and isinstance(self.endpoint, Endpoint)):
+                and isinstance(self.endpoint, Endpoint) and isinstance(self.proof, Proof)
+                and self.name in self.proof.aliases and (self.name == "nginx") == (self.proof.launcher == "nginx")):
             raise ValueError("Неверный тип параметра службы")
         if self.manager == Manager.SUPERVISOR and self.verb == Verb.RELOAD and self.name != "nginx":
             raise ValueError("Supervisor поддерживает адресный reload только для nginx")
 
     @classmethod
-    def select(cls, raw):
+    def select(cls, raw, services):
         if not isinstance(raw, dict) or set(raw) != {"manager", "name", "verb"}:
             raise ValueError("Нужны manager, name и verb")
         validate_name(raw["name"])
         manager, verb = Manager(raw["manager"]), Verb(raw["verb"])
-        endpoint = managed_services().get(f"{manager}:{raw['name']}")
-        if endpoint is None:
-            raise ValueError("Служба не разрешена")
-        return cls(manager, raw["name"], verb, endpoint)
+        item = services.get(f"{manager}:{raw['name']}")
+        if not item:
+            raise Unconfirmed("Служба не подтверждена или запрещена политикой. Уточните обслуживаемое приложение.")
+        return cls.load(dict(raw, endpoint=item["web"], proof=item["proof"]))
 
     @classmethod
     def load(cls, raw):
-        return cls(Manager(raw["manager"]), raw["name"], Verb(raw["verb"]), Endpoint(**raw["endpoint"]))
+        if "proof" not in raw:
+            raise ValueError("Старый план без доказательств")
+        proof = Proof(**dict(raw["proof"], aliases=tuple(raw["proof"]["aliases"])))
+        return cls(Manager(raw["manager"]), raw["name"], Verb(raw["verb"]), Endpoint(**raw["endpoint"]), proof)
 
     def allowed(self):
-        return managed_services().get(f"{self.manager}:{self.name}") == self.endpoint
+        policy = managed_services()
+        return policy is None or policy.get(f"{self.manager}:{self.name}") == self.endpoint
+
+    def confirm(self, probe, pid, *, after=False):
+        services = discovered(probe.run("discover_services"))
+        current = self.select(dict(manager=self.manager, name=self.name, verb=self.verb), services)
+        expected = replace(self.proof, pid=pid) if after else self.proof
+        if current.endpoint != self.endpoint or current.proof != expected or current.proof.pid != pid:
+            raise Unconfirmed("Изменились маршрут, конфигурация или владелец порта.")
 
     def describe(self):
         return f"{self.manager} / {self.name} / {self.verb}"
@@ -153,6 +260,9 @@ def service_state(op, result):
     if (result.exit_code or fields.get("Id") != op.name + ".service"
             or fields.get("LoadState") != "loaded" or fields.get("NeedDaemonReload") != "no"):
         raise ValueError("Юнит не загружен, является псевдонимом или требует daemon-reload")
+    names = fields.get("Names","").split()
+    if sorted(names) != sorted(name + ".service" for name in op.proof.aliases):
+        raise ValueError("Изменились псевдонимы systemd")
     state = {("active", "running"): "running", ("inactive", "dead"): "stopped",
              ("failed", "failed"): "failed"}.get((fields.get("ActiveState"), fields.get("SubState")))
     if not state or not re.fullmatch(r"[0-9]+", fields.get("MainPID", "")):

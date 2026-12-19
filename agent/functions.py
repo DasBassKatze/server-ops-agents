@@ -22,6 +22,7 @@ def integer(low, high):
 
 def schemas():
     static = {
+        "discover_services": "Проверка принадлежности служб маршруту Nginx и параметров web перед планом",
         "os": "ОС и ядро", "managers": "PID 1 и менеджеры служб",
         "processes": "Процессы без аргументов", "disk": "Занятость дисков",
         "memory": "Оперативная память", "listeners": "Локальные слушающие порты",

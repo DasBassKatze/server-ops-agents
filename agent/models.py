@@ -79,7 +79,7 @@ class Plan:
         if self.operation is not None or self.before is not None:
             if (self.data_change or not isinstance(self.operation, ServiceOperation)
                     or not isinstance(self.before, Snapshot) or not self.before.supports(self.operation.verb)
-                    or self.action != self.operation.describe()
+                    or self.before.pid != self.operation.proof.pid or self.action != self.operation.describe()
                     or self.fingerprint != self.before.fingerprint(self.target, self.operation)):
                 raise Conflict("Операция не соответствует плану")
         if type(self.data_change) is not bool:
@@ -98,6 +98,7 @@ class Plan:
             f"Обоснование — {self.rationale}", f"Предложение — {self.action}",
         ]
         if self.operation:
+            lines.append("Принадлежность — " + self.operation.proof.describe())
             lines.extend([f"Исходное состояние — {self.before.state}, PID {self.before.pid}, "
                           f"HTTP {self.before.http or 'нет ответа'} (curl {self.before.curl})",
                           f"Контроль приложения — {self.operation.endpoint.describe()}, ожидается HTTP 2xx"])

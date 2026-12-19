@@ -1,4 +1,5 @@
 """Проверки реального исполнителя с заменой только SSH-транспорта."""
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -9,7 +10,7 @@ from agent.executor import Executor
 from agent.models import Conflict, Plan
 from agent.ops import propose
 from agent.orchestrator import Orchestrator
-from agent.services import managed_services
+from agent.services import discovered, managed_services
 from agent.storage import connection, initialize
 from agent.tasks import Tasks
 from agent.tools import Result, SSHConfig
@@ -17,7 +18,7 @@ from agent.verify import VerifyAgent
 
 
 def systemd(active=True, reloadable="yes", unit="shop.service"):
-    return (f"Id={unit}\nLoadState=loaded\nCanReload={reloadable}\nNeedDaemonReload=no\n"
+    return (f"Names={unit}\nId={unit}\nLoadState=loaded\nCanReload={reloadable}\nNeedDaemonReload=no\n"
             "StateChangeTimestampMonotonic=1337\nResult=success\n" +
             ("ActiveState=active\nSubState=running\nMainPID=55\n" if active else
              "ActiveState=inactive\nSubState=dead\nMainPID=0\n"))
@@ -25,6 +26,13 @@ def systemd(active=True, reloadable="yes", unit="shop.service"):
 
 def observation(name, out, args, rc=0):
     return dict(name=name, args=args, exit_code=rc, truncated=False, stdout=out, stderr="")
+
+
+def inventory(manager, name, pid, config="a"*64):
+    data = {"front":443,"tls":True,"port":8000,"candidates":[
+        dict(manager=manager,name=name,aliases=[name],pid=pid,owns=True,
+             launcher="nginx" if name=="nginx" else "uvicorn",config=config, uid=1001, directory="/opt/shop")]}
+    return Result(0,json.dumps(data),"",False)
 
 
 def build(manager="supervisor", name="shop", verb="start"):
@@ -36,6 +44,8 @@ def build(manager="supervisor", name="shop", verb="start"):
         out = name + (" STOPPED Dec 10 01:00 PM" if stopped else " RUNNING pid 55, uptime 0:00:20")
     obs = {1: observation("service", out, params, 3 if stopped and manager == "supervisor" else 0),
            2: observation("web", "HTTP 502 time=0.1", {})}
+    found = discovered(inventory(manager,name,0 if stopped else 55))
+    obs[3] = observation("discover_services",json.dumps(found),{})
     args = dict(kind="service", operation=dict(params, verb=verb), diagnosis="HTTP 502",
                 rationale="Ошибка прокси", action="не выполнять этот текст", risk="простой",
                 rollback="ручная проверка", check="ответ приложения",
@@ -73,6 +83,9 @@ def env(tmp_path, monkeypatch):
 
     def read(config, trust, command):
         op = e.plan.operation
+        if "/usr/bin/python3 -I" in command:
+            pid = (e.pid if e.running else 0) if e.commands else e.plan.before.pid
+            return inventory(op.manager, op.name, pid, "b"*64 if e.fail=="config" else "a"*64)
         web = command.startswith("curl ")
         if not e.commands:
             obs = e.obs[2 if web else 1]
@@ -123,8 +136,8 @@ def test_typed_lifecycle(env, manager, verb):
     assert not e.worker.step() and len(e.commands) == 1
     with connection(e.db) as db:
         events = db.execute("SELECT * FROM events WHERE type='command' ORDER BY id").fetchall()
-        assert [r["actor"] for r in events] == ["ops"]*3 + ["verify"]*2
-        assert events[2]["content"] == expected and events[2]["exit_code"] == 0
+        assert [r["actor"] for r in events] == ["ops"]*4 + ["verify"]*3
+        assert events[3]["content"] == expected and events[3]["exit_code"] == 0
 
 
 @pytest.mark.parametrize("name", ["sshd", "ssh", "ssh.socket", "NetworkManager", "networking",
@@ -171,7 +184,10 @@ def test_guard(env, fault):
     e = env
     plan = e.prepare(approve=fault != "approval")
     if fault == "parameters":
-        op = replace(plan.operation, name="nginx")
+        with pytest.raises(ValueError):
+            replace(plan.operation, name="nginx")
+        op = replace(plan.operation, name="nginx",
+                     proof=replace(plan.operation.proof, launcher="nginx", aliases=("nginx",)))
         plan = replace(plan, operation=op, action=op.describe(), fingerprint=plan.before.fingerprint(plan.target, op))
     if fault in ("approval", "decision", "digest"):
         with connection(e.db, write=True) as db:
@@ -187,7 +203,7 @@ def test_guard(env, fault):
     assert not e.commands
 
 
-@pytest.mark.parametrize("fault", ["host", "policy", "pid", "http", "state", "expired"])
+@pytest.mark.parametrize("fault", ["host", "config", "policy", "pid", "http", "state", "expired"])
 def test_stale_requires_fresh_approval(env, monkeypatch, fault):
     e = env
     e.prepare(verb="restart")

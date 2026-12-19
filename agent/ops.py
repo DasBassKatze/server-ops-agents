@@ -12,7 +12,7 @@ from agent.models import Plan, Question
 from agent.redact import mask
 from agent.storage import connection
 from agent.tools import Diagnostics, Result, SSHError
-from agent.services import Endpoint, ServiceOperation, managed_services, snapshot
+from agent.services import Endpoint, ServiceOperation, Unconfirmed, discovered, managed_services, snapshot
 from agent.tools.summary import safe_args
 from agent.tools.ssh import identity
 from agent.verify import assess
@@ -141,7 +141,14 @@ def evidence_for(args, observations):
 
 def service_plan(raw, observations, sources):
     try:
-        op = ServiceOperation.select(raw)
+        discovery = [obs for obs in observations.values() if obs["name"] == "discover_services"]
+        if not discovery:
+            raise ValidationError("Сначала выполни discover_services, затем service и web")
+        if discovery[-1]["truncated"] or discovery[-1]["exit_code"]:
+            raise Unconfirmed("Не удалось получить полные доказательства. Уточните приложение.")
+        op = ServiceOperation.select(raw, json.loads(discovery[-1]["stdout"]))
+    except (Unconfirmed, ValidationError):
+        raise
     except (ValueError, TypeError):
         raise ValidationError("Недопустимая операция или служба вне списка разрешений") from None
     status = response = None
@@ -162,6 +169,8 @@ def service_plan(raw, observations, sources):
         before = snapshot(op, result(status), result(response))
     except ValueError:
         raise ValidationError("Нет устойчивого состояния службы или результата проверки приложения") from None
+    if before.pid != op.proof.pid:
+        raise Unconfirmed("Изменился PID службы. Уточните её состояние.")
     if not before.supports(op.verb):
         raise ValidationError("Действие несовместимо с текущим состоянием службы или возможностью reload")
     return op, before
@@ -216,8 +225,9 @@ class OpsAgent:
         limits = self.client.limits
         dialog = [{"type": e["type"], "content": mask(e["content"])} for e in history
                   if e["type"] in ("reply", "question", "rejection", "plan", "verify")]
-        policy = {k: asdict(v) for k, v in managed_services().items()}
-        messages = [{"role": "system", "content": PROMPT + "\nРазрешённые службы и параметры web — " + dump(policy)},
+        policy = managed_services()
+        policy = "автообнаружение" if policy is None else {k: asdict(v) for k,v in policy.items()}
+        messages = [{"role": "system", "content": PROMPT + "\nДополнительное ограничение служб — " + dump(policy)},
                     {"role": "user", "content": dump({"request": mask(request), "dialog": dialog[-8:]})}]
         observations, seen = {}, set()
         repetitions = Counter()
@@ -234,7 +244,10 @@ class OpsAgent:
                     if not observations:
                         raise InvalidCall("Нет наблюдений текущего исследования", name, args)
                     if name == "submit_plan":
-                        plan = propose(args, observations, self._target())
+                        try:
+                            plan = propose(args, observations, self._target())
+                        except Unconfirmed as exc:
+                            return Question(str(exc))
                         if not plan.data_change:
                             return plan
                         preview = observations[args["selection_id"]]["args"]
@@ -293,6 +306,14 @@ class OpsAgent:
                 except SSHError as exc:
                     raise OpsError(str(exc)) from None
                 else:
+                    if name == "discover_services":
+                        try:
+                            found = discovered(result)
+                        except Unconfirmed as exc:
+                            return Question(str(exc))
+                        if not found:
+                            return Question("Нет подтверждённых разрешённых служб. Уточните маршрут и политику управления.")
+                        result = Result(0, dump(found), "", False)
                     index = len(observations) + 1
                     payload = {"observation": index, "exit_code": result.exit_code,
                                "stdout": mask(result.stdout)[:2000], "stderr": mask(result.stderr)[:400],

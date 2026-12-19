@@ -56,9 +56,11 @@ class Executor:
             if f"{self.config.host}:{self.config.port} {trust.fingerprint}" != plan.target:
                 raise Stale("Другой ключ SSH-сервера.")
             try:
-                now = observe(Diagnostics(task, self.config, path=self.path), op)
+                probe = Diagnostics(task, self.config, path=self.path)
+                now = observe(probe, op)
+                op.confirm(probe, now.pid)
             except ValueError:
-                raise Stale("Нет достоверного снимка состояния.") from None
+                raise Stale("Не подтверждены состояние или принадлежность службы.") from None
             if now.fingerprint(plan.target, op) != plan.fingerprint or not op.allowed():
                 raise Stale("Изменились служба, приложение или политика.")
             # Уникальный ключ (task,version) фиксируется до первой возможной отправки.

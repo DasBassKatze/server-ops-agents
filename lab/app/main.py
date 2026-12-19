@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Annotated, Literal
 
 import psycopg
@@ -8,7 +9,7 @@ from psycopg.rows import dict_row
 from starlette.responses import HTMLResponse, JSONResponse
 
 app = FastAPI(title="Программа лояльности")
-templates = Jinja2Templates(directory="/opt/loyalty")
+templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent))
 Page = Annotated[int, Query(ge=1, le=2_147_483_647)]
 PageSize = Annotated[int, Query(ge=1, le=100)]
 

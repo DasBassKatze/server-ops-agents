@@ -65,6 +65,7 @@ class VerifyAgent:
         probe = Diagnostics(task, self.config, path=self.path, actor="verify")
         try:
             fresh = observe(probe, op)
+            op.confirm(probe, fresh.pid, after=True)
         except (SSHError, ValueError):
             return Verdict(False, "Verify не получил достоверные данные о службе и приложении.")
         passed = fresh.running and fresh.curl == 0 and fresh.http is not None and 200 <= fresh.http < 300

@@ -1,7 +1,9 @@
 """Реестр разрешённых операций. Аргументы проверяются до открытия SSH-соединения."""
+import hashlib
 import inspect
 import re
 import shlex
+from pathlib import Path
 from typing import Literal
 
 from agent.tools import postgres
@@ -24,7 +26,7 @@ def service(name: str, manager: Literal["systemd", "supervisor"] = "systemd") ->
     if manager == "systemd":
         return ("systemctl --no-pager show -p LoadState -p ActiveState -p SubState "
                 "-p MainPID -p Result -p Id -p CanReload -p NeedDaemonReload "
-                f"-p InvocationID -p StateChangeTimestampMonotonic -- {name}")
+                f"-p Names -p InvocationID -p StateChangeTimestampMonotonic -- {name}")
     if manager == "supervisor":
         return f"sudo -n -- supervisorctl status {name}"
     raise ValueError("Неизвестный менеджер служб")
@@ -59,6 +61,8 @@ def web(port: int = 443, path: Literal["/", "/health", "/healthz", "/ready"] = "
 
 
 _FIXED = {
+    "discover_services": "sudo -n -- /usr/bin/python3 -I -S -c " + shlex.quote(
+        Path(__file__).with_name("inventory.py").read_text()),
     "os": "uname -srm && cat /etc/os-release",
     "processes": "ps -eo pid,ppid,user,stat,pcpu,pmem,comm --sort=-pcpu",
     "managers": ("ps -p 1 -o comm=; for m in systemctl supervisorctl service rc-service; "
@@ -85,7 +89,11 @@ def compile_tool(tool: str, args: dict) -> tuple[str, str]:
     if not isinstance(tool, str):
         raise ValueError("Неверное имя инструмента")
     if tool in _FIXED and not args:
-        return _FIXED[tool], _FIXED[tool]
+        command = _FIXED[tool]
+        if tool == "discover_services":
+            checksum = hashlib.sha256(command.encode()).hexdigest()
+            return command, f"sudo -n -- /usr/bin/python3 -I -S -c <inventory.py> (SHA-256 команды {checksum})"
+        return command, command
     if tool not in _TOOLS:
         raise ValueError("Неизвестный инструмент или лишние параметры")
     builder = _TOOLS[tool]

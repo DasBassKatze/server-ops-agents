@@ -43,7 +43,7 @@ def test_restore_lab(tmp_path, monkeypatch):
                     evidence=[dict(observation=1, quote="STOPPED"), dict(observation=2, quote="HTTP 502")])
     client = Mock(path=path, limits=Limits())
     client.complete.side_effect = [
-        {"tool_calls": [call(1, "service", service), call(2, "web", web)]},
+        {"tool_calls": [call(1, "service", service), call(2, "web", web), call(4, "discover_services", {})]},
         {"tool_calls": [call(3, "submit_plan", proposal)]},
     ]
     worker = Orchestrator(path, ops=OpsAgent(client, config), executor=Executor(config, path),

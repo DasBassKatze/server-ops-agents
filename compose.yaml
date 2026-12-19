@@ -11,7 +11,7 @@ services:
       - agent_journal:/var/log/agent
       - lab_client_key:/run/lab-client:ro
     environment:
-      MANAGED_SERVICES: "${MANAGED_SERVICES-supervisor:loyalty=https:443:/health:insecure,supervisor:nginx=https:443:/:insecure}"
+      MANAGED_SERVICES:
       LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       POLZA_API_KEY: ${POLZA_API_KEY:-}

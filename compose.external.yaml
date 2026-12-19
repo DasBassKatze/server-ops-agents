@@ -12,5 +12,4 @@ services:
         bind:
           create_host_path: false
     environment:
-      MANAGED_SERVICES: "${MANAGED_SERVICES-}"
       TARGET_SSH_KEY: /run/secrets/target_ssh_key
