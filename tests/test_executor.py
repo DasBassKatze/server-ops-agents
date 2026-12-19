@@ -83,6 +83,11 @@ def env(tmp_path, monkeypatch):
 
     def read(config, trust, command):
         op = e.plan.operation
+        if "def meaningful(body)" in command:
+            info = dict(front=200, upstream=200, meaningful=True, same=True)
+            return Result(0, json.dumps(info | getattr(e, "content", {})), "", False)
+        if command.endswith(" route"):
+            return Result(0, json.dumps(dict(front=443, tls=True, port=8000, path="/")), "", False)
         if "/usr/bin/python3 -I" in command:
             pid = (e.pid if e.running else 0) if e.commands else e.plan.before.pid
             return inventory(op.manager, op.name, pid, "b"*64 if e.fail=="config" else "a"*64)
@@ -136,7 +141,7 @@ def test_typed_lifecycle(env, manager, verb):
     assert not e.worker.step() and len(e.commands) == 1
     with connection(e.db) as db:
         events = db.execute("SELECT * FROM events WHERE type='command' ORDER BY id").fetchall()
-        assert [r["actor"] for r in events] == ["ops"]*4 + ["verify"]*3
+        assert [r["actor"] for r in events] == ["ops"]*4 + ["verify"]*5
         assert events[3]["content"] == expected and events[3]["exit_code"] == 0
 
 
@@ -334,3 +339,11 @@ def test_replay_under_another_alias_and_verb(env):
         with pytest.raises(Conflict, match="Повтор"):
             check_replay(db, e.task, plan)
     assert len(e.commands) == 1
+
+
+@pytest.mark.parametrize("bad", [{"front": 500}, {"same": False}, {"meaningful": False}, {"upstream": 503}])
+def test_proxy_alone_does_not_confirm_repair(env, bad):
+    env.content = bad
+    env.prepare()
+    assert env.worker.step() and env.worker.step()
+    assert env.state() == "investigating" and len(env.commands) == 1

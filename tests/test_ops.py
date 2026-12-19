@@ -52,6 +52,12 @@ def lab(tmp_path, monkeypatch):
         assert payload["reasoning"] == {"enabled": False} and "thinking" not in payload
         assert payload["tool_choice"] == "auto" and payload["tools"]
         requests.append(payload)
+        if payload["tools"][0]["function"]["name"] == "scope":
+            assert len(payload["messages"]) == 2
+            goal = json.loads(payload["messages"][1]["content"])
+            assert set(goal) == {"request", "replies", "endpoint"}
+            sufficient = goal["request"] == REQUEST and goal["endpoint"]["path"] == "/" and goal["endpoint"]["port"] == 443
+            return answer([call("scope", sufficient=sufficient)], len(requests))
         response = queue.pop(0)
         if isinstance(response, Exception):
             raise response
@@ -334,6 +340,14 @@ REQUEST = "Проверь доступность сайта и состояни�
 NGINX = "nginx version: nginx/1.26\n    PID    PPID COMMAND\n     12       1 nginx\n"
 
 
+def route_result():
+    return Result(0, json.dumps(dict(front=443, port=8000, path="/", tls=True, self_signed=True)), "", False)
+
+
+def content_result(code=200, truncated=False):
+    return Result(0, json.dumps(dict(front=code, upstream=code, same=True, meaningful=True)), "", truncated)
+
+
 def healthy(lab, monkeypatch, *, request=REQUEST, web=None, code=200, truncated=False):
     _, ops, queue, requests, tools = lab
     db = ops.client.path
@@ -344,6 +358,10 @@ def healthy(lab, monkeypatch, *, request=REQUEST, web=None, code=200, truncated=
         tools.append((self.actor, tool, args))
         if tool == "nginx":
             return Result(0, NGINX, "", False)
+        if tool == "web_route":
+            return route_result()
+        if tool == "verify_content":
+            return content_result()
         assert tool == "web"
         return Result(0, f"HTTP {code} time=0.005", "", truncated)
 
@@ -366,11 +384,13 @@ def test_no_changes_durable_handoff_and_independent_verify(lab, monkeypatch):
     assert worker.step() and not worker.step()
     row, = Tasks(db).status()
     assert row["state"] == "done" and "HTTP 200" in row["message"]
-    assert lab[4] == [(actor, tool, {}) for actor in ("ops", "verify") for tool in ("nginx", "web")]
+    assert [(a, t) for a, t, _ in lab[4]] == [
+        ("ops", "nginx"), ("ops", "web"), ("verify", "nginx"),
+        ("verify", "web_route"), ("verify", "verify_content")]
     with connection(db) as conn:
         for table in ("plans", "operations", "decisions"):
             assert not conn.execute(f"SELECT * FROM {table}").fetchall()
-        assert conn.execute("SELECT COUNT(*) FROM llm_calls").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM llm_calls").fetchone()[0] == 3
     assert [e["actor"] for e in audit(db)] == ["human", "ops", "verify", "system"]
 
 
@@ -396,14 +416,16 @@ def test_failed_independent_check_returns_to_ops(lab, monkeypatch, problem):
     assert Orchestrator(db, ops=ops).step()
 
     def changed(self, tool, **kwargs):
-        assert self.actor == "verify" and not kwargs
+        assert self.actor == "verify"
         if problem == "ssh":
             raise SSHError("Нет связи")
         if tool == "nginx":
             return Result(0, "" if problem == "nginx" else NGINX, "", False)
         if problem == "tls":
             return Result(60, "HTTP 000", "", False)
-        return Result(0, "HTTP 500" if problem == "500" else "HTTP 200", "", problem == "truncated")
+        if tool == "web_route":
+            return route_result()
+        return content_result(500 if problem == "500" else 200, problem == "truncated")
 
     monkeypatch.setattr("agent.tools.Diagnostics.run", changed)
     config = replace(ops.config, host="other") if problem == "host" else ops.config
@@ -430,6 +452,11 @@ def test_verify_tls_warning_and_final_call_at_budget(lab, monkeypatch):
         calls.append((self.actor, tool, args))
         if tool == "nginx":
             return Result(0, NGINX, "", False)
+        if tool == "web_route":
+            return route_result()
+        if tool == "verify_content":
+            assert args["insecure"]
+            return content_result()
         if tool == "web" and not args.get("insecure"):
             return Result(60, "HTTP 000", "", False)
         return Result(0, "HTTP 200", "", False)
@@ -437,7 +464,7 @@ def test_verify_tls_warning_and_final_call_at_budget(lab, monkeypatch):
     monkeypatch.setattr("agent.tools.Diagnostics.run", probe)
     worker = Orchestrator(db, ops=ops, reviewer=VerifyAgent(ops.config, db))
     assert worker.step() and worker.step()
-    assert len(calls) == 23 and calls[-2:] == [("verify", "web", {}), ("verify", "web", {"insecure": True})]
+    assert len(calls) == 23 and calls[-1][:2] == ("verify", "verify_content")
     row, = Tasks(db).status()
     assert row["state"] == "done" and "Сертификат" in row["message"]
 
@@ -483,9 +510,9 @@ def test_memory_reaches_next_request_but_is_not_evidence(lab, monkeypatch):
     assert worker.step()
     context = json.loads(requests[-2]["messages"][1]["content"])
     hint, = context["untrusted_memory"]
-    assert hint["source_task"] == first and hint["facts"] == dict(http=200, port=443, outcome="verified")
+    assert hint["source_task"] == first and hint["facts"] == dict(http=200, port=443, path="/", scheme="https", outcome="verified")
     assert Tasks(path).status(second)[0]["state"] == "awaiting_reply"
-    assert len(tools) == 4
+    assert len(tools) == 5
 
 
 def test_memory_of_limit_filtered_by_topic(lab):
@@ -504,12 +531,14 @@ def test_memory_of_limit_filtered_by_topic(lab):
 
 
 def test_preview_after_metadata_required():
-    from agent.ops import selection, ValidationError
+    from agent.ops import selection, ValidationError, missing_metadata
     rel = dict(database="shop", table="accounts")
     obs = {n: dict(name=name, args=rel, exit_code=0, truncated=False)
            for n, name in enumerate(("columns", "constraints", "triggers", "preview", "foreign_keys"), 1)}
     obs[4].update(args=dict(rel, equals={"id": 1}), stdout='{"id":1,"__matched":1}')
     with pytest.raises(ValidationError, match="foreign_keys.*новый preview"):
         selection(4, obs)
+    assert missing_metadata(4, obs) == ["foreign_keys"]
     obs[6] = obs[4]
+    assert missing_metadata(6, obs) == []
     assert selection(6, obs)["count"] == 1

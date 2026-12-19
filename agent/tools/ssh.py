@@ -174,6 +174,8 @@ class Diagnostics:
     def run(self, tool: str, **args) -> Result:
         from agent.tools.catalog import _FIXED, _TOOLS, compile_tool
         try:
+            if tool == "verify_content" and self.actor != "verify":
+                raise ValueError("Только независимая проверка")
             command, description = compile_tool(tool, args)
         except (ValueError, TypeError) as exc:
             known = isinstance(tool, str) and (tool in _FIXED or tool in _TOOLS)

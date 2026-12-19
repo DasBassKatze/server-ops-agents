@@ -1,4 +1,8 @@
+import json
+from dataclasses import asdict
 import time
+
+from agent.services import Endpoint
 from typing import Protocol
 
 from agent import memory
@@ -27,14 +31,15 @@ class Verify(Protocol):
 
 
 class DiagnosticVerify(Protocol):
-    def check_no_changes(self, task: int, request: str, target: str, insecure: bool) -> Verdict: ...
+    def check_no_changes(self, task: int, request: str, target: str, endpoint: Endpoint) -> Verdict: ...
 
 
 class Orchestrator:
     def __init__(self, path=DATABASE, *, ops: Ops | None = None,
                  executor: Executor | None = None, verify: Verify | None = None,
                  reviewer: DiagnosticVerify | None = None,
-                 data_executor: DataExecutor | None = None, postgres: Postgres | None = None, ttl=900):
+                 data_executor: DataExecutor | None = None, postgres: Postgres | None = None, ttl=900, unavailable=None):
+        self.unavailable = unavailable
         self.postgres = postgres
         self.data_executor = data_executor
         self.reviewer = reviewer
@@ -63,18 +68,21 @@ class Orchestrator:
             handlers[State.EXECUTING] = self._execute
         if self.verify is not None or self.reviewer is not None:
             handlers[State.VERIFYING] = self._verify
+        if self.unavailable:
+            for state in (State.INVESTIGATING, State.EXECUTING, State.VERIFYING):
+                handlers.setdefault(state, self._unavailable)
         if not handlers:
             return False
         with connection(self.path) as db:
             marks = ",".join("?" for _ in handlers)
             row = db.execute(
-                f"""SELECT tasks.*, n.target AS review_target, n.insecure FROM tasks
+                f"""SELECT tasks.*, n.target AS review_target, n.endpoint FROM tasks
                     LEFT JOIN no_changes n ON n.task=tasks.id AND n.revision=tasks.revision
                     WHERE state IN ({marks}) AND (state!='verifying' OR
                         CASE WHEN n.task IS NULL THEN ? ELSE ? END) ORDER BY
                     CASE state WHEN 'verifying' THEN 0 WHEN 'executing' THEN 1 ELSE 2 END,
                     updated_at,id LIMIT 1""",
-                (*handlers, self.verify is not None, self.reviewer is not None),
+                (*handlers, self.verify is not None or bool(self.unavailable), self.reviewer is not None or bool(self.unavailable)),
             ).fetchone()
         if row is None:
             return False
@@ -86,6 +94,10 @@ class Orchestrator:
                     message = str(exc) if isinstance(exc, OpsError) else f"Ошибка обработки ({type(exc).__name__})."
                     self._fail(db, row, message)
         return True
+
+    def _unavailable(self, row):
+        with connection(self.path, write=True) as db:
+            self._fail(db, row, "Ops недоступен. " + self.unavailable)
 
     def _fail(self, db, row, message):
         unknown = db.execute(
@@ -155,11 +167,12 @@ class Orchestrator:
                 record(db, task, "ops", "question", answer.text)
                 return
             if isinstance(answer, NoChanges):
-                if row["version"] or type(answer.insecure) is not bool:
+                if row["version"] or not isinstance(answer.endpoint, Endpoint):
                     raise Conflict("Нельзя подменить план проверкой доступности")
                 move(db, row, State.VERIFYING, answer.summary)
-                db.execute("INSERT INTO no_changes(task,revision,target,insecure) VALUES (?,?,?,?)",
-                           (task, row["revision"] + 1, required(answer.target), answer.insecure))
+                db.execute("INSERT INTO no_changes(task,revision,target,insecure,endpoint) VALUES (?,?,?,?,?)",
+                           (task, row["revision"] + 1, required(answer.target), answer.endpoint.insecure,
+                            json.dumps(asdict(answer.endpoint))))
                 record(db, task, "ops", "result", answer.summary)
                 return
             if not isinstance(answer, Plan):
@@ -269,7 +282,8 @@ class Orchestrator:
         if row["review_target"] is not None:
             plan = None
             verdict = self.reviewer.check_no_changes(
-                row["id"], row["request"], row["review_target"], bool(row["insecure"]))
+                row["id"], row["request"], row["review_target"],
+                Endpoint(**json.loads(row["endpoint"])) if row["endpoint"] else None)
         else:
             checked = self._verify_operation(row)
             if checked is None:
@@ -280,7 +294,8 @@ class Orchestrator:
         with connection(self.path, write=True) as db:
             state = State.DONE if verdict.passed else State.INVESTIGATING
             memory.outcome(db, row["id"], plan.target if plan else row["review_target"], plan,
-                           "verified" if verdict.passed else "unconfirmed", verdict.http)
+                           "verified" if verdict.passed else "unconfirmed", verdict.http,
+                           endpoint=row["endpoint"])
             message = verdict.message
             if (not verdict.passed and plan and plan.change and db.execute(
                     "SELECT 1 FROM events WHERE task=? AND version=? AND type='verify'",

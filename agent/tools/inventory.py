@@ -1,6 +1,6 @@
 """Фиксированная диагностика для /usr/bin/python3 -I -S на сервере.
 
-Не принимает параметров. В ответ не включаются аргументы команд, переменные
+Режим route возвращает только маршрут. В ответ не включаются аргументы команд, переменные
 окружения, содержимое файлов конфигурации и произвольный вывод процессов.
 """
 import configparser
@@ -13,6 +13,7 @@ import pwd
 import re
 import shlex
 import subprocess
+import sys
 import time
 
 
@@ -97,7 +98,7 @@ def directives(text):
     return root
 
 
-def route(text):
+def route(text, *, details=False):
     root = directives(text)
     http = [block for words, block in root if words == ["http"]]
     if len(http) > 1 or (http and not http[0]):
@@ -130,7 +131,8 @@ def route(text):
             if (body is None or not re.fullmatch(r"/[\w./-]*", args[-1])
                     or args[1:-1] not in ([], ["="], ["^~"]) or any(child is not None for _,child in body)):
                 raise ValueError
-            if args[-1] != "/":
+            if args[-1] != "/" and not (any(a[0] == "proxy_pass" for a,_ in body)
+                    and re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/){0,3}(?:healthz?|readyz?|livez?|status)", args[-1])):
                 # Статика и локальные ответы не должны вести к другому приложению.
                 if any(a[0].endswith("_pass") or a[0] in ("rewrite","try_files","error_page") for a,_ in body):
                     raise ValueError
@@ -146,10 +148,12 @@ def route(text):
             proxy = re.fullmatch(r"http://(unix:/[\w./-]+:?|[\w.:-]+)/?", proxies[0][1])
             if not proxy:
                 raise ValueError
-            routes.append((port, tls, proxy[1]))
+            if args[-1] != "/" and proxies[0][1].endswith("/"):
+                raise ValueError
+            routes.append((port, tls, proxy[1], args[-1]))
     if len(routes) != 1:
         raise ValueError
-    port, tls, destination = routes[0]
+    port, tls, destination, path = routes[0]
     if re.fullmatch(r"[\w-]+", destination):
         blocks = [b for a,b in scope if a == ["upstream",destination]]
         if len(blocks) != 1 or not blocks[0]:
@@ -164,11 +168,11 @@ def route(text):
         socket = destination[5:].rstrip(":")
         if not re.fullmatch(r"/(?:run|var/run|srv|opt)/[\w./-]+\.sock", socket) or ".." in socket:
             raise ValueError
-        return port, tls, socket
+        return (port, tls, socket, path) if details else (port, tls, socket)
     addr = re.fullmatch(r"(?:127\.0\.0\.1|localhost):(\d+)", destination)
     if not addr or not 1024 <= int(addr[1]) <= 65535:
         raise ValueError
-    return port, tls, int(addr[1])
+    return (port, tls, int(addr[1]), path) if details else (port, tls, int(addr[1]))
 
 
 def self_signed(text):
@@ -338,7 +342,9 @@ def listener(port, pid, uid, *, proxy=False):
 
 def collect():
     text = nginx()
-    front, tls, port = route(text)
+    front, tls, port, path = route(text, details=True)
+    if sys.argv[1:] == ["route"]:
+        return dict(front=front, tls=tls, port=port, path=path, self_signed=tls and self_signed(text))
     candidates = []
     units = []
     if Path("/usr/bin/supervisorctl").exists() and any(
@@ -391,7 +397,7 @@ def collect():
         candidates.append(dict(manager=manager,name=name,aliases=aliases,launcher=binary,
                                config=config, pid=pid, owns=listener(front if proxy else port,pid,uid,proxy=proxy),
                                uid=uid, directory="" if proxy else directory))
-    return dict(front=front, tls=tls, self_signed=tls and self_signed(text), port=port, candidates=candidates)
+    return dict(front=front, tls=tls, path=path, self_signed=tls and self_signed(text), port=port, candidates=candidates)
 
 
 if __name__ == "__main__":

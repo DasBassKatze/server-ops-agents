@@ -1,54 +1,56 @@
 """Независимая проверка службы и локальной доступности приложения."""
-import re
+import json
+from dataclasses import asdict
 
 from agent import pgverify
 from agent.models import NoChanges, Plan, Verdict
-from agent.services import Verb, observe
+from agent.services import Endpoint, Verb, observe
 from agent.storage import DATABASE
 from agent.tools.ssh import identity
 from agent.tools import Diagnostics, SSHError
 from agent.tools.summary import http_status, nginx_count
 
 
-def web_diagnostic(request):
-    # Не разрешаем закрыть произвольную задачу по двум проверкам веб-сервера.
-    if "/" in request:
-        return False
-    words = set(re.findall(r"\w+", request.lower()))
-    return bool(words & {"сайт", "сайта", "nginx", "веб", "website", "site"}) and words <= {
-        "проверь", "проверить", "проверьте", "проверка", "пожалуйста", "диагностика",
-        "доступность", "доступен", "доступна", "работает", "работоспособность", "состояние",
-        "статус", "работу", "ли", "и", "сайт", "сайта", "веб", "сервер", "сервера",
-        "nginx", "локально", "без", "изменений", "проведи", "диагностику", "главная", "страница", "открывается", "сейчас",
-        "check", "health", "status", "website", "site", "and", "web", "server",
-    }
-
-
-def assess(request, sources, observations, target):
-    if not web_diagnostic(request):
-        raise ValueError("Задача выходит за рамки проверки сайта")
-    nginx = web = None
-    for i, obs in observations.items():
-        args = obs["args"]
-        if obs["name"] == "nginx":
-            nginx = i
-        if (obs["name"] == "web" and args.get("path", "/") == "/"
-                and args.get("scheme", "https") == "https" and args.get("port", 443) == 443):
-            web = i
+def assess(sources, observations, target):
+    if any(obs["name"] in ("preview", "triggers", "constraints", "foreign_keys") for obs in observations.values()):
+        raise ValueError("Исследование данных нельзя завершить только проверкой сайта")
+    last = {obs["name"]: i for i, obs in observations.items()}
+    nginx, web = last.get("nginx"), last.get("web")
     if nginx not in sources or web not in sources:
-        raise ValueError("Нужны последние наблюдения nginx и web для HTTPS / на порту 443")
+        raise ValueError("Нужны последние наблюдения nginx и web для проверяемого маршрута")
     for obs in (sources[nginx], sources[web]):
         if obs["exit_code"] or obs["truncated"]:
             raise ValueError("Ошибка или обрезанный результат проверки сайта")
     code = http_status(sources[web]["stdout"])
     if not nginx_count(sources[nginx]["stdout"]) or not code or not 200 <= code < 300:
         raise ValueError("Нет подтверждения процесса Nginx и ответа HTTP 2xx")
-    insecure = sources[web]["args"].get("insecure", False)
+    endpoint = Endpoint(**sources[web]["args"])
     message = (f"Ops не предлагает изменений. Nginx работает [{nginx}], "
-               f"локально HTTPS / вернул HTTP {code} [{web}]. Требуется проверка Verify.")
-    if insecure:
-        message += " Доверие к сертификату не проверено."
-    return NoChanges(target, insecure, message)
+               f"{endpoint.describe()} вернул HTTP {code} [{web}]. Требуется проверка Verify.")
+    return NoChanges(target, endpoint, message)
+
+
+def application(probe, endpoint, expected=None):
+    route = probe.run("web_route")
+    if route.exit_code or route.truncated:
+        raise ValueError
+    data = json.loads(route.stdout)
+    if (type(data["tls"]) is not bool or data["front"] != endpoint.port
+            or endpoint.scheme != ("https" if data["tls"] else "http")
+            or data["path"] not in ("/", endpoint.path)
+            or (endpoint.insecure and data.get("self_signed") is not True)
+            or (expected is not None and data["port"] != expected)):
+        raise ValueError
+    result = probe.run("verify_content", **asdict(endpoint), upstream=data["port"])
+    if result.exit_code or result.truncated:
+        return False, None, "Не удалось прочитать ответы прокси и приложения."
+    info = json.loads(result.stdout)
+    front, back = info["front"], info["upstream"]
+    if type(front) is not int or type(back) is not int:
+        raise ValueError
+    ok = 200 <= front < 300 and front == back and info["meaningful"] is True and info["same"] is True
+    explanation = "Содержимое совпадает." if ok else "Ответы различаются или содержат признаки ошибки."
+    return ok, front, f"Nginx HTTP {front}, приложение HTTP {back}. {explanation}"
 
 
 class VerifyAgent:
@@ -74,29 +76,26 @@ class VerifyAgent:
                    f"{op.endpoint.describe()} — HTTP {fresh.http or 'нет ответа'}, curl {fresh.curl}.")
         if op.verb == Verb.RESTART and fresh.pid == plan.before.pid:
             return Verdict(False, message + " Смена PID после restart не подтверждена.", fresh.http)
+        if passed:
+            try:
+                passed, _, detail = application(probe, op.endpoint, op.proof.port)
+                message += " " + detail
+            except (SSHError, ValueError, TypeError, KeyError):
+                return Verdict(False, message + " Не подтверждён маршрут или ответ приложения.", fresh.http)
         return Verdict(passed, message + (" Проверка пройдена." if passed else " Проверка не пройдена."), fresh.http)
 
-    def check_no_changes(self, task, request, target, insecure):
-        if not web_diagnostic(request) or not target or target != identity(self.path, self.config):
-            return Verdict(False, "Verify не подтвердил цель или идентичность сервера.")
+    def check_no_changes(self, task, request, target, endpoint):
+        if not endpoint or not target or target != identity(self.path, self.config):
+            return Verdict(False, "Verify не подтвердил маршрут или идентичность сервера.")
         probe = Diagnostics(task, self.config, path=self.path, actor="verify")
         try:
             nginx = probe.run("nginx")
-            web = probe.run("web")
-            untrusted = web.exit_code == 60 and insecure
-            if untrusted:
-                web = probe.run("web", insecure=True)
-        except SSHError as exc:
-            return Verdict(False, f"Verify не смог выполнить проверку. {exc}")
-        running = not nginx.exit_code and not nginx.truncated and nginx_count(nginx.stdout) > 0
-        code = http_status(web.stdout)
-        passed = running and not web.exit_code and not web.truncated and code is not None and 200 <= code < 300
-        message = "Nginx работает" if running else "Работа Nginx не подтверждена"
-        message += f", локально HTTPS / — HTTP {code}." if code else ", локально нет HTTP-ответа."
-        if untrusted or web.exit_code == 60:
-            message += " Сертификат не прошёл проверку."
-        if untrusted:
-            message += " Повторный запрос выполнен без проверки сертификата."
-        if not passed:
-            message += f" Проверка не пройдена (nginx rc={nginx.exit_code}, curl rc={web.exit_code})."
-        return Verdict(passed, message + (" Изменений не вносили." if passed else ""), code)
+            if nginx.exit_code or nginx.truncated or not nginx_count(nginx.stdout):
+                return Verdict(False, "Verify не подтвердил процесс Nginx.")
+            passed, code, detail = application(probe, endpoint)
+        except (SSHError, ValueError, TypeError, KeyError):
+            return Verdict(False, "Verify не подтвердил маршрут Nginx или ответ приложения.")
+        message = f"{endpoint.describe()}. {detail}"
+        if endpoint.insecure:
+            message += " Сертификат не проверялся."
+        return Verdict(passed, message + " Изменений не вносили.", code)

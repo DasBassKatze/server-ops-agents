@@ -6,7 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from agent import memory
-from agent.functions import schemas
+from agent.functions import function, schemas
 from agent.journal import record
 from agent.llm import OpsError
 from agent.models import Plan, Question
@@ -21,6 +21,7 @@ from agent.pgexecutor import Postgres
 from agent.pgchange import Unclear
 
 PROMPT = Path(__file__).with_name("prompts").joinpath("ops.md").read_text()
+SCOPE = Path(__file__).with_name("prompts").joinpath("scope.md").read_text()
 TOOLS = schemas()
 ALLOWED = {t["function"]["name"]: t["function"]["parameters"] for t in TOOLS}
 FINAL = {"ask_human", "submit_plan", "no_changes"}
@@ -91,6 +92,14 @@ def relation(args):
     return args.get("database"), args.get("schema", "public"), args.get("table")
 
 
+def missing_metadata(index, observations):
+    table = relation(observations[index]["args"])
+    return sorted(METADATA - {
+        obs["name"] for n, obs in observations.items() if n < index and not obs["exit_code"]
+        and not obs["truncated"] and relation(obs["args"]) == table
+    })
+
+
 def selection(index, observations):
     if type(index) is not int or index not in observations:
         raise ValidationError("Неизвестный номер выборки")
@@ -99,10 +108,8 @@ def selection(index, observations):
     if (chosen["name"] != "preview" or chosen["exit_code"] or chosen["truncated"]
             or not args.get("equals")):
         raise ValidationError("Нужна полная успешная выборка preview с фильтром equals")
-    checks = {o["name"] for n, o in observations.items() if n < index and not o["exit_code"]
-              and not o["truncated"] and relation(o["args"]) == relation(args)}
-    if not METADATA <= checks:
-        missing = ", ".join(sorted(METADATA - checks))
+    missing = ", ".join(missing_metadata(index, observations))
+    if missing:
         raise ValidationError(f"До выбранного preview не выполнены {missing} для этой таблицы. "
                               "Дополни недостающие проверки, затем получи новый preview и обнови selection_id и evidence.")
     rows = [json.loads(line) for line in chosen["stdout"].splitlines()]
@@ -225,6 +232,25 @@ class OpsAgent:
             record(db, task, "ops", "result", message,
                    details={"tool": name, "args": safe_args(name, args), "reason": reason, **counts})
 
+    def _confirm_scope(self, task, request, dialog, endpoint):
+        # Отдельный контекст получает только цель оператора и проверяемый адрес.
+        # Ни журналов сервера, ни предложенного самой моделью диагноза здесь нет.
+        goal = dict(request=mask(request), replies=[e["content"] for e in dialog if e["type"] == "reply"],
+                    endpoint=asdict(endpoint))
+        scope = function("scope", "Достаточно ли проверки доступности?",
+                         {"sufficient": {"type": "boolean"}}, ("sufficient",))
+        result = self.client.complete(task, [
+            {"role": "system", "content": SCOPE},
+            {"role": "user", "content": dump(goal)}], [scope])
+        calls = result.get("tool_calls")
+        if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+            return False
+        fn = calls[0].get("function")
+        if not isinstance(fn, dict) or fn.get("name") != "scope":
+            return False
+        args = json.loads(fn.get("arguments", "{}"))
+        return isinstance(args, dict) and set(args) == {"sufficient"} and args["sufficient"] is True
+
     def investigate(self, task, request, history):
         diagnostic = Diagnostics(task, self.config, path=self.client.path)
         limits = self.client.limits
@@ -267,13 +293,16 @@ class OpsAgent:
                                 task, plan, args.get("mutation"), preview)
                         except Unclear as exc:
                             return Question(str(exc))
-                    if any(e["type"] in ("plan", "reply") for e in history):
+                    if any(e["type"] == "plan" for e in history):
                         raise InvalidCall("Требуется учесть план или уточнения оператора", name, args)
                     sources, _ = evidence_for(args, observations)
                     try:
-                        return assess(request, sources, observations, self._target())
+                        review = assess(sources, observations, self._target())
+                        if not self._confirm_scope(task, request, dialog, review.endpoint):
+                            raise ValueError("Проверка доступности по этому адресу не покрывает всю задачу. Уточни цель.")
+                        return review
                     except ValueError as exc:
-                        raise InvalidCall(str(exc), name, args) from None
+                        raise InvalidCall(str(exc) if type(exc) is ValueError else "Не подтверждена цель задачи", name, args) from None
                 assistant_calls = [
                     {"id": cid, "type": "function", "function": {"name": name, "arguments": dump(args)}}
                     for cid, name, args in calls
@@ -343,5 +372,7 @@ class OpsAgent:
                                "truncated": result.truncated or len(result.stdout) > 2000 or len(result.stderr) > 400}
                     observations[index] = dict(payload, name=name, args=args)
                 feedback = {"remaining_tools": limits.tools - attempt, "untrusted_data": payload}
+                if name == "preview" and "observation" in payload:
+                    feedback["missing_before_preview"] = missing_metadata(index, observations)
                 messages.append({"role": "tool", "tool_call_id": cid, "content": dump(feedback)})
         raise OpsError("Достигнут лимит итераций Ops. Нет итогового решения.")

@@ -107,7 +107,7 @@ class Proof:
         socket = f"слушатель принадлежит PID {self.pid}" if self.pid else "нет слушателя, служба остановлена"
         address = f"порт {self.port}" if isinstance(self.port, int) else f"Unix-сокет {self.port}"
         process = f", UID {self.uid}, каталог {self.directory}" if self.directory else ""
-        return (f"Nginx / → {address}, запуск {self.launcher}{process}, {socket}. "
+        return (f"Nginx → {address}, запуск {self.launcher}{process}, {socket}. "
                 f"Имена — {', '.join(self.aliases)}. SHA-256 конфигурации — {self.config}")
 
 
@@ -119,7 +119,7 @@ def candidates(inventory):
     front, tls, port = inventory["front"], inventory["tls"], inventory["port"]
     if type(tls) is not bool or front == port:
         raise ValueError
-    endpoint = Endpoint("https" if tls else "http", front, "/", tls and inventory.get("self_signed") is True)
+    endpoint = Endpoint("https" if tls else "http", front, inventory.get("path", "/"), tls and inventory.get("self_signed") is True)
     services = {}
     seen = set()
     names = set()
@@ -147,6 +147,7 @@ def candidates(inventory):
             continue
         web = endpoint if policy is None else policy[key]
         if ((web.scheme, web.port) != (endpoint.scheme, endpoint.port)
+                or (endpoint.path != "/" and web.path != endpoint.path)
                 or (web.insecure and not endpoint.insecure)):
             continue
         services[key] = {"web": asdict(web), "proof": asdict(proof)}

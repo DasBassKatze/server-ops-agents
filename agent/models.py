@@ -3,7 +3,7 @@ import json
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 
-from agent.services import ServiceOperation, Snapshot
+from agent.services import Endpoint, ServiceOperation, Snapshot
 
 
 class Conflict(ValueError):
@@ -50,7 +50,7 @@ class Question:
 @dataclass(frozen=True)
 class NoChanges:
     target: str
-    insecure: bool
+    endpoint: Endpoint
     summary: str
 
 
@@ -91,6 +91,21 @@ class Plan:
                 required(example)
             required(self.rollback)
 
+    def impact(self):
+        if not self.change:
+            return f"Затронуто записей — {self.count}"
+        c = json.loads(self.change)
+        schema = c.get("schema", "public")
+        operation = "DELETE" if c["kind"] == "delete" else "UPDATE"
+        tables = [f"{schema}.{c['table']} — {operation} {self.count}"]
+        total = self.count
+        if c.get("ledger"):
+            tables.append(f"{schema}.{c['ledger']} — INSERT {self.count}")
+            total += self.count
+        if c["kind"] == "credit":
+            tables.append(f"Получателей — {self.count}, сумма начисления — {self.count * c['amount']}")
+        return "\n".join([*tables, f"Затронуто записей — {total}"])
+
     def describe(self):
         lines = [
             f"Сервер — {self.target}", f"Диагноз — {self.diagnosis}",
@@ -101,10 +116,10 @@ class Plan:
             lines.append("Принадлежность — " + self.operation.proof.describe())
             lines.extend([f"Исходное состояние — {self.before.state}, PID {self.before.pid}, "
                           f"HTTP {self.before.http or 'нет ответа'} (curl {self.before.curl})",
-                          f"Контроль приложения — {self.operation.endpoint.describe()}, ожидается HTTP 2xx"])
+                          f"Контроль приложения — {self.operation.endpoint.describe()}, ожидаются HTTP 2xx и совпадающие ответы Nginx и приложения"])
         if self.data_change:
             lines.extend([
-                f"Выборка — {self.selection}", f"Затронуто записей — {self.count}",
+                f"Выборка — {self.selection}", self.impact(),
                 "Примеры — " + ", ".join(self.examples),
                 "Перед изменением обязательны повторная проверка выборки и проверенная резервная копия.",
             ])

@@ -43,7 +43,14 @@ def nginx_count(stdout):
 def summary(tool, result):
     out = result.stdout
     data = {"lines": len(out.splitlines()), "truncated": result.truncated}
-    if tool == "discover_services":
+    if tool == "verify_content" and not result.exit_code:
+        try:
+            checked = json.loads(out)
+            data.update({k: checked[k] for k in ("front", "upstream", "meaningful", "same")
+                         if type(checked[k]) in (int, bool)})
+        except (ValueError, KeyError, TypeError):
+            data["error"] = "unconfirmed"
+    elif tool == "discover_services":
         try:
             inventory = json.loads(out)
             data["candidates"] = len(inventory["candidates"])

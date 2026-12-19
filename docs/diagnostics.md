@@ -60,13 +60,23 @@ with connection() as db:
 | service | name, manager (systemd или supervisor) |
 | logs | source (journal, supervisor, nginx_error, nginx_access), lines (1–100), name для службы |
 | nginx, nginx_config | Версия и процессы, выборочные директивы из стандартных путей |
-| web | scheme, port, path (/, /health, /healthz, /ready), insecure |
+| web_route | Маршрут из Nginx, front — входной порт, port — локальный upstream, tls, self_signed, path |
+| web | scheme, port, path, insecure |
 | postgres, databases | Проверка готовности и список баз. Для databases можно указать служебную database |
 | tables | database |
 | columns, constraints, foreign_keys, triggers | database, table, schema (по умолчанию public) |
 | preview | database, table, columns (1–10), schema, equals (до 5 равенств), limit (1–20) |
 
-HTTP-проверка обращается только к 127.0.0.1 без перехода по перенаправлениям.
+Инструмент web обращается только к 127.0.0.1 без перехода по перенаправлениям.
+Допустимы / и пути с окончанием health, healthz, ready, readyz, live, livez
+или status, включая до трёх сегментов префикса, например /api/v1/health.
+Запросы с параметрами, обходом каталогов и произвольными адресами отклоняются.
+
+Внутренний инструмент verify_content отсутствует в списке функций модели.
+Он проверяет локальный ответ Nginx и прямой ответ приложения через TCP или
+Unix-сокет. На один ответ отводится до 1 МиБ и четырёх секунд. В журнал
+попадают коды front и upstream и признаки meaningful и same. Тексты страниц
+и содержимое JSON в ответ инструмента не включаются.
 Для самоподписанного сертификата лаборатории флаг insecure отключает проверку
 TLS только для данного вызова. Проверяйте HTTP-статус отдельно от кода curl.
 

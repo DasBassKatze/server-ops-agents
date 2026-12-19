@@ -4,6 +4,7 @@ import re
 
 from agent.redact import SENSITIVE, mask
 from agent.tools.summary import summary
+from agent.tools.catalog import safe_path
 
 MAX_ITEMS = 6
 MAX_BYTES = 2048
@@ -62,13 +63,16 @@ def rejection(db, target, task, reason, tool):
               hint=advice[reason], tool=name)
 
 
-def outcome(db, task, target, plan, status, http=None):
+def outcome(db, task, target, plan, status, http=None, *, endpoint=None):
     """Фиксируется вместе с переходом задачи. Успех поступает только от Verify."""
     if not target:
         return
     verified = status == "verified"
     if plan is None:
-        _save(db, target, task, "health", "nginx", outcome=status, port=443, http=http)
+        if endpoint:
+            route = json.loads(endpoint)
+            _save(db, target, task, "health", "nginx", outcome=status,
+                  port=route["port"], path=route["path"], scheme=route["scheme"], http=http)
         return
     if plan.operation:
         op = plan.operation
@@ -127,6 +131,7 @@ def recall(db, target, task, request):
             continue
         if not isinstance(facts, dict) or not all(
             _safe(k) and (v is None or type(v) is int or _safe(v)
+                          or (kind == "health" and k == "path" and safe_path(v) and not SENSITIVE.search(v))
                           or (k == "managers" and isinstance(v, list) and all(map(_safe, v))))
             for k, v in facts.items()
         ):

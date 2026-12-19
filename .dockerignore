@@ -32,3 +32,4 @@
 !agent/tools/*.py
 !agent/prompts/
 !agent/prompts/ops.md
+!agent/prompts/scope.md

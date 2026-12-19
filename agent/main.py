@@ -23,7 +23,7 @@ def main():
     with DATABASE.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         initialize()
-        reviewer = executor = None
+        reviewer = executor = unavailable = None
         try:
             config = SSHConfig.from_env()
             managed_services()
@@ -31,12 +31,14 @@ def main():
             executor = Executor(config)
             ops = OpsAgent(Client.from_env(), config)
         except OpsError as exc:
+            unavailable = str(exc)
             logging.warning("%s", exc)
             ops = None
         except (ValueError, KeyError):
-            logging.warning("Некорректная конфигурация SSH или MANAGED_SERVICES. Проверьте параметры.")
+            unavailable = "Некорректная конфигурация SSH или MANAGED_SERVICES. Проверьте параметры."
+            logging.warning("%s", unavailable)
             ops = None
-        worker = Orchestrator(ops=ops, reviewer=reviewer, verify=reviewer, executor=executor,
+        worker = Orchestrator(ops=ops, unavailable=unavailable, reviewer=reviewer, verify=reviewer, executor=executor,
                               postgres=reviewer.postgres if reviewer else None)
         journal = Journal()
         recovering = True

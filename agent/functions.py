@@ -27,6 +27,7 @@ def schemas():
         "processes": "Процессы без аргументов", "disk": "Занятость дисков",
         "memory": "Оперативная память", "listeners": "Локальные слушающие порты",
         "systemd_services": "Службы systemd", "supervisor_services": "Процессы Supervisor",
+        "web_route": "Локальный маршрут Nginx. front — порт сайта, port — внутренний upstream",
         "nginx": "Версия и процессы Nginx", "nginx_config": "Listen, upstream и proxy_pass",
         "postgres": "Готовность PostgreSQL",
     }
@@ -42,7 +43,7 @@ def schemas():
             "name": TEXT, "lines": integer(1, 100)}, ("source",)),
         function("web", "Проверка локального HTTP без перехода по ссылкам", {
             "port": integer(1, 65535), "scheme": enum("http", "https"),
-            "path": enum("/", "/health", "/healthz", "/ready"), "insecure": {"type": "boolean"}}),
+            "path": {"type": "string", "description": "/ или безопасный путь health, healthz, ready, readyz, live, livez, status с префиксом до трёх сегментов"}, "insecure": {"type": "boolean"}}),
         function("databases", "Список баз", {"database": TEXT}),
         function("tables", "Таблицы и схемы", {"database": TEXT}, ("database",)),
         function("preview", "Выборка с числом совпадений, условия равенства объединены И", {

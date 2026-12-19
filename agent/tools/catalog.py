@@ -1,5 +1,6 @@
 """Реестр разрешённых операций. Аргументы проверяются до открытия SSH-соединения."""
 import hashlib
+import json
 import inspect
 import re
 import shlex
@@ -47,9 +48,14 @@ def logs(source: Literal["journal", "supervisor", "nginx_error", "nginx_access"]
     raise ValueError("Некорректный источник журнала")
 
 
-def web(port: int = 443, path: Literal["/", "/health", "/healthz", "/ready"] = "/",
+def safe_path(path):
+    return (isinstance(path, str) and len(path) <= 80 and re.fullmatch(
+        r"/(?:(?:[a-zA-Z0-9_-]+/){0,3}(?:healthz?|readyz?|livez?|status))?", path) is not None)
+
+
+def web(port: int = 443, path: str = "/",
         scheme: Literal["http", "https"] = "https", insecure: bool = False) -> str:
-    if scheme not in ("http", "https") or path not in ("/", "/health", "/healthz", "/ready"):
+    if scheme not in ("http", "https") or not safe_path(path):
         raise ValueError("Разрешены только локальные проверки доступности")
     if type(insecure) is not bool or (insecure and scheme != "https"):
         raise ValueError("Некорректная настройка TLS")
@@ -82,17 +88,37 @@ _FIXED = {
     "listeners": "ss -ltn",
     "postgres": "sudo -n -u postgres -- pg_isready -t 3",
 }
+_FIXED["web_route"] = _FIXED["discover_services"] + " route"
+
+
+def content(*, scheme, port, path, insecure, upstream):
+    web(port, path, scheme, insecure)
+    if type(upstream) is int:
+        if not 1024 <= upstream <= 65535 or port == upstream:
+            raise ValueError("Недопустимый порт приложения")
+    elif not (isinstance(upstream, str) and ".." not in upstream and
+              re.fullmatch(r"/(?:run|var/run|srv|opt)/[\w./-]+\.sock", upstream)):
+        raise ValueError("Недопустимый сокет приложения")
+    script = Path(__file__).with_name("content.py").read_text()
+    params = json.dumps([scheme, port, path, insecure, upstream])
+    return shlex.join(["/usr/bin/python3", "-I", "-S", "-c", script, params])
+
+
 _TOOLS = {"service": service, "logs": logs, "web": web, **postgres.TOOLS}
 
 
 def compile_tool(tool: str, args: dict) -> tuple[str, str]:
     if not isinstance(tool, str):
         raise ValueError("Неверное имя инструмента")
+    if tool == "verify_content":
+        command = content(**args)
+        checksum = hashlib.sha256(command.encode()).hexdigest()
+        return command, f"python3 -I -S -c <content.py> {json.dumps(args)} (SHA-256 команды {checksum})"
     if tool in _FIXED and not args:
         command = _FIXED[tool]
-        if tool == "discover_services":
+        if tool in ("discover_services", "web_route"):
             checksum = hashlib.sha256(command.encode()).hexdigest()
-            return command, f"sudo -n -- /usr/bin/python3 -I -S -c <inventory.py> (SHA-256 команды {checksum})"
+            return command, f"sudo -n -- /usr/bin/python3 -I -S -c <inventory.py> {tool} (SHA-256 команды {checksum})"
         return command, command
     if tool not in _TOOLS:
         raise ValueError("Неизвестный инструмент или лишние параметры")

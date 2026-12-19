@@ -32,6 +32,8 @@ def demo(phase):
         assert db.execute("SELECT fingerprint FROM ssh_hosts").fetchone()[0] == fingerprint
 
     def complete(task, messages, tools):
+        if tools[0]["function"]["name"] == "scope":
+            return {"tool_calls": [call(4, "scope", sufficient=True)]}
         hints = json.loads(messages[1]["content"]).get("untrusted_memory", [])
         observations = [json.loads(m["content"])["untrusted_data"] for m in messages if m["role"] == "tool"]
         previous = [h["facts"] for h in hints if h["kind"] == "service" and h["facts"]["outcome"] == "verified"]

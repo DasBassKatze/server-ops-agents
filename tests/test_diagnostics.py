@@ -172,7 +172,7 @@ def test_migration_from_v1(tmp_path):
     initialize(path)
     assert Tasks(path).status(task)[0]["state"] == "investigating"
     with connection(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
         assert not db.execute("SELECT * FROM ssh_hosts").fetchall()
 
 
